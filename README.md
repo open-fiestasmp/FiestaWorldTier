@@ -127,8 +127,9 @@ objects and staging directories; this is not an OS-level filesystem quota.
 reserve, and each publish checks it again while holding the store's writer
 lock. The check protects against Fiesta's own concurrent uploads, but other
 users of the filesystem can still consume space between the check and write.
-Use an OS-enforced quota as the hard limit where the host supports it. The
-example uses a 50 GB object cap and leaves a 40 GB filesystem reserve. The
+If omitted, the floor defaults to 40 GiB. It cannot limit other users of the
+filesystem, so use an OS-enforced quota as the hard cap where supported. The
+example uses a 50 GB object cap and the default 40 GiB free-space reserve. The
 companion Paper 1.21.11 patch provides
 marked demand restore, per-region I/O leases, and an experimental
 `offloadRegion(...)` API that copies a bundle under a short Paper lease, uploads

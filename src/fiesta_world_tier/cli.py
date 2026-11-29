@@ -14,7 +14,12 @@ from contextlib import closing
 from pathlib import Path, PurePosixPath
 
 from .leases import FileRegionLease
-from .openssh_store import OpenSSHConfig, OpenSSHObjectStore, TransientTransferError
+from .openssh_store import (
+    DEFAULT_REMOTE_MINIMUM_FREE_BYTES,
+    OpenSSHConfig,
+    OpenSSHObjectStore,
+    TransientTransferError,
+)
 from .paper_lease import paper_lease_is_held
 from .store import DIMENSION_KEYS, DIMENSION_ROOTS, RegionKey, TierError, TierManager
 
@@ -171,7 +176,9 @@ def _make_manager(config: dict) -> TierManager:
         known_hosts=Path(remote["known_hosts"]),
         remote_root=PurePosixPath(remote["remote_root"]),
         max_bytes=int(remote["max_bytes"]),
-        minimum_free_bytes=remote.get("minimum_free_bytes", 0),
+        minimum_free_bytes=remote.get(
+            "minimum_free_bytes", DEFAULT_REMOTE_MINIMUM_FREE_BYTES
+        ),
         control_path=Path(remote["control_path"]) if remote.get("control_path") else None,
         compression=remote.get("compression", False),
         sftp_download_buffer_size_bytes=remote.get("sftp_download_buffer_size_bytes", 262144),

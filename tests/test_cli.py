@@ -314,6 +314,7 @@ class PaperLeaseCliTests(unittest.TestCase):
 
     def test_manager_factory_returns_a_tier_manager(self):
         from fiesta_world_tier.cli import _make_manager
+        from fiesta_world_tier.openssh_store import DEFAULT_REMOTE_MINIMUM_FREE_BYTES
 
         config = {
             "server_root": str(self.server_root),
@@ -329,12 +330,20 @@ class PaperLeaseCliTests(unittest.TestCase):
             },
         }
         store = object()
-        with patch("fiesta_world_tier.cli.OpenSSHObjectStore", return_value=store):
+        with patch(
+            "fiesta_world_tier.cli.OpenSSHObjectStore",
+            return_value=store,
+        ) as store_factory:
             manager = _make_manager(config)
 
         self.assertEqual(manager.server_root, self.server_root.resolve())
         self.assertIs(manager.store, store)
         self.assertEqual(manager.local_free_reserve_bytes, 15 * 1024**3)
+        self.assertEqual(DEFAULT_REMOTE_MINIMUM_FREE_BYTES, 40 * 1024**3)
+        self.assertEqual(
+            store_factory.call_args.args[0].minimum_free_bytes,
+            DEFAULT_REMOTE_MINIMUM_FREE_BYTES,
+        )
 
     def test_offload_cli_requires_the_live_paper_region_lock(self):
         from fiesta_world_tier.paper_lease import paper_lease_is_held

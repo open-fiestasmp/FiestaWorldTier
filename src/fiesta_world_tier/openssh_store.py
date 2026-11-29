@@ -22,6 +22,7 @@ from .store import DirectoryObjectStore, RegionKey, TierError
 
 MAX_MANIFEST_BYTES = 1024 * 1024
 MAX_BUNDLE_FILES = 4096
+DEFAULT_REMOTE_MINIMUM_FREE_BYTES = 40 * 1024**3
 TRANSIENT_SSH_DIAGNOSTIC = re.compile(
     r"(?:connection refused|connection timed out|operation timed out|no route to host|"
     r"network is unreachable|connection reset by peer|connection aborted|"
@@ -68,7 +69,7 @@ class OpenSSHConfig:
     known_hosts: Path
     remote_root: PurePosixPath
     max_bytes: int
-    minimum_free_bytes: int = 0
+    minimum_free_bytes: int = DEFAULT_REMOTE_MINIMUM_FREE_BYTES
     control_path: Path | None = None
     compression: bool = False
     sftp_download_buffer_size_bytes: int = 262144
