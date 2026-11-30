@@ -47,9 +47,11 @@ region offload. Cataloging and planning persist local access metadata, but do
 not offload regions. Each actual upload rechecks exact quota under the remote
 writer lock. Set `cold_age_days` in the private JSON config; candidate selection
 and staged offload use that value, with age checked under Paper's lease before
-and after upload. Before measuring quota, `plan` cleans abandoned staging
-records older than seven days. It removes a remote duplicate only if no
-remote-only marker exists and the full local bundle remains.
+and after upload. Before measuring quota, `plan` cleans abandoned offload
+snapshots and restore download stages older than seven days. It removes an
+offload's remote duplicate only if no remote-only marker exists and the full
+local bundle remains. A stale restore download stage is disposable because its
+verified remote bundle remains available for a later restore attempt.
 
 The command validates the marker's dimension, coordinates, and manifest hash,
 checks the configured world root, verifies the complete downloaded bundle,

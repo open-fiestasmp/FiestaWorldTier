@@ -540,6 +540,9 @@ class PaperLeaseCliTests(unittest.TestCase):
             def cleanup_stale_offload_snapshots(self):
                 return 0
 
+            def cleanup_stale_restore_stages(self):
+                return 0
+
             def plan_local_budget(
                 self, target_bytes, age_seconds, protected, remote_available_bytes, max_selected
             ):
@@ -580,6 +583,7 @@ class PaperLeaseCliTests(unittest.TestCase):
             "last_access": 100.0,
         }])
         self.assertEqual(payload["mode"], "dry-run")
+        self.assertEqual(payload["stale_restore_stages_cleaned"], 0)
         self.assertFalse(payload["filesystem_atime_trusted"])
         self.assertFalse(payload["automatic_eviction_enabled"])
         self.assertTrue(payload["requires_paper_region_lease_before_each_offload"])

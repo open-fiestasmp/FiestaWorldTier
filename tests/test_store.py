@@ -285,6 +285,38 @@ class RegionTierTests(unittest.TestCase):
         self.assertTrue(self.store.object_exists(self.key))
         self.assertTrue((self.root / "world/.world-tier/remote/r.-2.5.json").exists())
 
+    def test_stale_restore_stage_cleanup_keeps_recent_and_unknown_directories(self):
+        stage_root = self.root / ".world-tier-stage"
+        stale = stage_root / "restore-stale"
+        recent = stage_root / "restore-current"
+        other = stage_root / "unrelated"
+        for directory in (stale, recent, other):
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / "partial-region.mca").write_bytes(b"partial")
+        os.utime(stale, (100, 100))
+        os.utime(recent, (150, 150))
+        os.utime(other, (50, 50))
+
+        cleaned = self.manager.cleanup_stale_restore_stages(max_age_seconds=100, now=201)
+
+        self.assertEqual(cleaned, 1)
+        self.assertFalse(stale.exists())
+        self.assertTrue(recent.is_dir())
+        self.assertTrue(other.is_dir())
+
+    def test_stale_restore_stage_cleanup_rejects_symlinks(self):
+        stage_root = self.root / ".world-tier-stage"
+        stage_root.mkdir()
+        target = Path(self.temp.name) / "outside-stage"
+        target.mkdir()
+        (target / "kept.mca").write_bytes(b"preserve")
+        (stage_root / "restore-symlink").symlink_to(target, target_is_directory=True)
+
+        with self.assertRaisesRegex(TierError, "unsafe staged restore path"):
+            self.manager.cleanup_stale_restore_stages(max_age_seconds=100, now=201)
+
+        self.assertEqual((target / "kept.mca").read_bytes(), b"preserve")
+
     def test_paper_restore_can_recover_from_marker_after_journal_loss(self):
         original = self.local_contents()
         self.manager.offload(self.key)

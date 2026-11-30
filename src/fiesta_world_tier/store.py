@@ -1115,6 +1115,33 @@ class TierManager:
             cleaned += 1
         return cleaned
 
+    def cleanup_stale_restore_stages(
+        self, max_age_seconds: float = 7 * 86_400, now: float | None = None
+    ) -> int:
+        """Remove abandoned restore downloads while retaining recent stages."""
+        if not math.isfinite(max_age_seconds) or max_age_seconds <= 0:
+            raise ValueError("restore staging age must be positive and finite")
+        stage_root = self.server_root / ".world-tier-stage"
+        if stage_root.is_symlink():
+            raise TierError("world-tier staging directory is a symlink")
+        if not stage_root.exists():
+            return 0
+        if not stage_root.is_dir():
+            raise TierError("world-tier staging path is not a directory")
+        cutoff = (time.time() if now is None else now) - max_age_seconds
+        cleaned = 0
+        for restore_stage in stage_root.iterdir():
+            if not restore_stage.name.startswith("restore-"):
+                continue
+            if restore_stage.is_symlink() or not restore_stage.is_dir():
+                raise TierError(f"unsafe staged restore path: {restore_stage}")
+            if restore_stage.stat().st_mtime > cutoff:
+                continue
+            shutil.rmtree(restore_stage)
+            DirectoryObjectStore._fsync_dir(stage_root)
+            cleaned += 1
+        return cleaned
+
     def offload(self, key: RegionKey) -> None:
         with self._operation_lock:
             with self.acquire_region_lease(key) as acquired:

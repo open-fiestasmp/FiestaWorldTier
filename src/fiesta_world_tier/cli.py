@@ -397,6 +397,7 @@ def plan(args: argparse.Namespace) -> None:
     manager = _make_manager(config)
     manager.catalog_local_regions(trust_atime=trust_atime)
     stale_snapshots_cleaned = manager.cleanup_stale_offload_snapshots()
+    stale_restore_stages_cleaned = manager.cleanup_stale_restore_stages()
     remote_usage_bytes = manager.store.usage_snapshot()
     remote_quota_bytes = manager.store.max_bytes
     remote_quota_headroom_bytes = max(0, remote_quota_bytes - remote_usage_bytes)
@@ -443,6 +444,7 @@ def plan(args: argparse.Namespace) -> None:
         "remote_free_snapshot_is_advisory": bool(remote_minimum_free_bytes),
         "requires_paper_region_lease_before_each_offload": True,
         "stale_offload_snapshots_cleaned": stale_snapshots_cleaned,
+        "stale_restore_stages_cleaned": stale_restore_stages_cleaned,
         "automatic_eviction_enabled": False,
     })
     print(json.dumps(result, separators=(",", ":")))
