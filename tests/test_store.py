@@ -205,6 +205,48 @@ class RegionTierTests(unittest.TestCase):
         self.assertFalse(self.store.object_exists(self.key))
         self.assertNotEqual(self.local_contents(), original)
 
+    def test_staged_offload_recovers_after_interrupted_local_eviction(self):
+        original = self.local_contents()
+        self.manager.record_access(self.key, when=100)
+        snapshot_id = "33345678-1234-1234-1234-123456789abc"
+        self.manager.snapshot_offload(self.key, snapshot_id, age_seconds=1)
+        manifest_hash = self.manager.publish_offload_snapshot(self.key, snapshot_id)
+
+        interrupted_member = self.root / "world/entities/r.-2.5.mca"
+        original_unlink = Path.unlink
+
+        def interrupt_entity_delete(path, *args, **kwargs):
+            if path == interrupted_member:
+                raise OSError("simulated eviction interruption")
+            return original_unlink(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", interrupt_entity_delete):
+            with self.assertRaisesRegex(OSError, "simulated eviction interruption"):
+                self.manager.finalize_offload_snapshot(self.key, snapshot_id, manifest_hash, age_seconds=1)
+
+        marker = self.manager._marker_path(self.key)
+        self.assertTrue(marker.is_file())
+        self.assertEqual(self.manager.state(self.key), "EVICTING")
+        self.assertFalse((self.root / "world/region/r.-2.5.mca").exists())
+        self.assertTrue(self.store.object_exists(self.key))
+
+        self.manager.abort_offload_snapshot(self.key, snapshot_id, manifest_hash)
+        self.assertFalse(self.manager._offload_snapshot_dir(snapshot_id).exists())
+        self.assertTrue(self.store.object_exists(self.key))
+        restarted_manager = TierManager(
+            self.root,
+            self.manager.journal,
+            self.store,
+            self.lease.acquire,
+            local_free_reserve_bytes=0,
+        )
+        restarted_manager.recover(self.key)
+
+        self.assertEqual(restarted_manager.state(self.key), "LOCAL_ONLY")
+        self.assertEqual(self.local_contents(), original)
+        self.assertFalse(marker.exists())
+        self.assertEqual(self.store.usage(), 0)
+
     def test_stale_stage_recovery_deletes_only_unmarked_remote_duplicate(self):
         self.manager.record_access(self.key, when=100)
         snapshot_id = "42345678-1234-1234-1234-123456789abc"
