@@ -119,8 +119,12 @@ def region_state(args: argparse.Namespace) -> None:
         print("LOCAL" if _regular_terrain(terrain) else "UNTRACKED")
     elif state in ("EVICTING", "REMOTE_ONLY", "RESTORING"):
         print("REMOTE")
-    elif state == "CACHED" and not _regular_terrain(terrain):
-        print("REMOTE")
+    elif state == "CACHED":
+        if not _regular_terrain(terrain):
+            print("REMOTE")
+            return
+        _make_manager(config).recover(key)
+        print("LOCAL")
     elif _regular_terrain(terrain):
         print("LOCAL")
     else:
@@ -143,13 +147,9 @@ def recover_if_remote(args: argparse.Namespace) -> None:
 
     if state in ("EVICTING", "REMOTE_ONLY", "RESTORING"):
         _make_manager(config).recover(key)
-    elif state == "CACHED" and not _regular_terrain(terrain):
-        manager = _make_manager(config)
-        manifest_hash = manager.stored_manifest_hash(key)
-        if manifest_hash is None:
-            raise TierError("cached region has no journaled manifest checksum")
-        manager.restore(key, expected_manifest_hash=manifest_hash)
-    elif state in ("LOCAL_ONLY", "UPLOADING", "CACHED"):
+    elif state == "CACHED":
+        _make_manager(config).recover(key)
+    elif state in ("LOCAL_ONLY", "UPLOADING"):
         if not _regular_terrain(terrain):
             raise TierError("tracked local terrain is missing; refusing to create an empty replacement")
     else:

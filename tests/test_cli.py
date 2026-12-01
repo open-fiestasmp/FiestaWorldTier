@@ -132,6 +132,44 @@ class RestoreCliTests(unittest.TestCase):
             region_state(args)
         self.assertEqual(output.getvalue().strip(), "UNTRACKED")
 
+    def test_cached_region_state_runs_recovery_cleanup_with_local_terrain(self):
+        journal = Path(self.temp.name) / "state.sqlite3"
+        with closing(sqlite3.connect(journal)) as db:
+            db.execute("CREATE TABLE regions (dimension TEXT, x INTEGER, z INTEGER, state TEXT)")
+            db.execute("INSERT INTO regions VALUES(?,?,?,?)", ("overworld", 3, 4, "CACHED"))
+            db.commit()
+        config_path = Path(self.temp.name) / "config.json"
+        config_path.write_text(json.dumps({
+            "server_root": str(self.server_root),
+            "journal": str(journal),
+            "dimensions": {"minecraft:overworld": "world"},
+        }), encoding="utf-8")
+        config_path.chmod(0o600)
+        args = type("Args", (), {
+            "config": str(config_path), "dimension_key": "minecraft:overworld",
+            "dimension_root": str(self.world), "region_x": 3, "region_z": 4,
+        })()
+        terrain = self.world / "region" / "r.3.4.mca"
+        terrain.parent.mkdir(parents=True)
+        terrain.write_bytes(b"local terrain")
+
+        class FakeManager:
+            def __init__(self):
+                self.keys = []
+
+            def recover(self, key):
+                self.keys.append(key)
+
+        manager = FakeManager()
+        for command in (region_state, recover_if_remote):
+            output = io.StringIO()
+            with patch("fiesta_world_tier.cli._make_manager", return_value=manager):
+                with redirect_stdout(output):
+                    command(args)
+            self.assertEqual(output.getvalue().strip(), "LOCAL")
+
+        self.assertEqual(manager.keys, [RegionKey("overworld", 3, 4)] * 2)
+
     def test_recovery_refuses_missing_tracked_local_region(self):
         journal = Path(self.temp.name) / "state.sqlite3"
         with closing(sqlite3.connect(journal)) as db:

@@ -818,82 +818,123 @@ class OpenSSHObjectStore:
         expected_manifest_hash: str | None = None,
         expected_manifest: dict | None = None,
     ) -> None:
-        if expected_manifest is not None and expected_manifest_hash is not None:
+        if expected_manifest_hash is not None and not re.fullmatch(r"[0-9a-f]{64}", expected_manifest_hash):
+            raise TierError("invalid expected manifest checksum for remote cleanup")
+        if expected_manifest is not None:
             self._validate_manifest(key, expected_manifest)
-            if not re.fullmatch(r"[0-9a-f]{64}", expected_manifest_hash):
-                raise TierError("invalid expected manifest checksum for remote cleanup")
-            object_path = self._object_path(key)
-            manifest_path = self._manifest_path(key)
-            lock_path = self.lock_path
-            lines = [
-                "set -eu",
-                "umask 077",
-                f"lock_path={shlex.quote(str(lock_path))}",
-                "if ! mkdir -- \"$lock_path\"; then exit 73; fi",
-                "cleanup() { rmdir -- \"$lock_path\" >/dev/null 2>&1 || true; }",
-                "trap cleanup EXIT",
-                "trap 'exit 129' HUP",
-                "trap 'exit 130' INT",
-                "trap 'exit 143' TERM",
-                f"manifest_path={shlex.quote(str(manifest_path))}",
-                "actual=$(sha256sum -- \"$manifest_path\")",
-                "actual=${actual%% *}",
-                f"if [ \"$actual\" != {shlex.quote(expected_manifest_hash)} ]; then echo FIESTA_TIER_MANIFEST_MISMATCH >&2; exit 71; fi",
-            ]
-            lines.extend(
-                f"rm -- {shlex.quote(self._remote_path(object_path / PurePosixPath(member)))}"
-                for member in sorted(expected_manifest["files"])
+
+        manifest_to_delete = expected_manifest
+        if manifest_to_delete is None or expected_manifest_hash is None:
+            try:
+                current_manifest, encoded = self._manifest(key)
+            except TierError:
+                if expected_manifest_hash is None:
+                    raise
+                if self._exists(self._manifest_path(key)):
+                    raise TierError(f"remote manifest is unavailable or corrupt for {key.name}")
+                manifest_to_delete = None
+            else:
+                current_hash = hashlib.sha256(encoded).hexdigest()
+                if expected_manifest_hash is not None and current_hash != expected_manifest_hash:
+                    raise TierError(f"remote manifest changed before cleanup for {key.name}")
+                if expected_manifest is not None and current_manifest != expected_manifest:
+                    raise TierError(f"remote manifest changed before cleanup for {key.name}")
+                manifest_to_delete = current_manifest
+                expected_manifest_hash = current_hash
+
+        if expected_manifest_hash is None:
+            raise TierError("remote cleanup requires a manifest checksum")
+
+        if manifest_to_delete is not None:
+            self._validate_manifest(key, manifest_to_delete)
+        object_path = self._object_path(key)
+        manifest_path = self._manifest_path(key)
+        lock_path = self.lock_path
+        lines = [
+            "set -eu",
+            "umask 077",
+            f"lock_path={shlex.quote(str(lock_path))}",
+            "if ! mkdir -- \"$lock_path\"; then exit 73; fi",
+            "cleanup() { rmdir -- \"$lock_path\" >/dev/null 2>&1 || true; }",
+            "trap cleanup EXIT",
+            "trap 'exit 129' HUP",
+            "trap 'exit 130' INT",
+            "trap 'exit 143' TERM",
+            f"object_path={shlex.quote(self._remote_path(object_path))}",
+            f"manifest_path={shlex.quote(self._remote_path(manifest_path))}",
+            'if [ -L "$object_path" ]; then exit 72; fi',
+            'if [ ! -e "$object_path" ]; then exit 0; fi',
+            'if [ ! -d "$object_path" ]; then exit 72; fi',
+            'if [ -L "$manifest_path" ]; then exit 72; fi',
+        ]
+        if manifest_to_delete is None:
+            lines.append('if [ -e "$manifest_path" ]; then exit 72; fi')
+        else:
+            lines.append(
+                f"unexpected=$(find \"$object_path\" -mindepth 1 -maxdepth 1 "
+                "! -name manifest.json ! -name region ! -name entities ! -name poi -print -quit)"
             )
+            lines.append('[ -z "$unexpected" ] || exit 72')
             directories = sorted(
                 {
                     object_path / PurePosixPath(member).parent
-                    for member in expected_manifest["files"]
+                    for member in manifest_to_delete["files"]
                     if PurePosixPath(member).parent != PurePosixPath(".")
                 },
                 key=lambda path: len(path.parts),
                 reverse=True,
             )
-            lines.extend(
-                f"rmdir -- {shlex.quote(self._remote_path(path))}"
-                for path in directories
-            )
-            lines.extend([
-                f"rm -- {shlex.quote(self._remote_path(manifest_path))}",
-                f"rmdir -- {shlex.quote(self._remote_path(object_path))}",
-            ])
-            result = self._ssh("; ".join(lines), check=False)
-            if result.returncode == 71 and "FIESTA_TIER_MANIFEST_MISMATCH" in result.stderr:
-                raise TierError(f"remote manifest changed before cleanup for {key.name}")
-            if result.returncode == 73:
-                raise TierError("remote writer lock is already present; inspect it before cleanup")
-            if result.returncode != 0:
-                raise TierError(f"remote bundle cleanup failed (exit {result.returncode}); inspect remote state")
-            return
-
-        with self._lock, self._remote_writer_lock():
-            manifest, encoded = self._manifest(key)
-            if expected_manifest is not None and manifest != expected_manifest:
-                raise TierError(f"remote manifest changed before cleanup for {key.name}")
-            if (expected_manifest_hash is not None
-                    and hashlib.sha256(encoded).hexdigest() != expected_manifest_hash):
-                raise TierError(f"remote manifest changed before cleanup for {key.name}")
-            object_path = self._object_path(key)
-            lines = [
-                f"rm -- {shlex.quote(self._remote_path(object_path / PurePosixPath(member)))}"
-                for member in sorted(manifest["files"])
+            expected_by_component = {
+                component: sorted(
+                    PurePosixPath(member).name
+                    for member in manifest_to_delete["files"]
+                    if PurePosixPath(member).parts[0] == component
+                )
+                for component in ("region", "entities", "poi")
+            }
+            for component, names in expected_by_component.items():
+                directory = object_path / component
+                quoted = shlex.quote(self._remote_path(directory))
+                conditions = " ".join(f"! -name {shlex.quote(name)}" for name in names)
+                lines.append(f"if [ -L {quoted} ] || [ -e {quoted} ] && [ ! -d {quoted} ]; then exit 72; fi")
+                if conditions:
+                    lines.append(
+                        f"if [ -d {quoted} ]; then unexpected=$(find {quoted} -mindepth 1 -maxdepth 1 "
+                        f"{conditions} -print -quit); [ -z \"$unexpected\" ] || exit 72; fi"
+                    )
+                lines.append(
+                    f"if [ -d {quoted} ]; then unexpected=$(find {quoted} -mindepth 1 -maxdepth 1 "
+                    "! -type f -print -quit); [ -z \"$unexpected\" ] || exit 72; fi"
+                )
+            for directory in directories:
+                quoted = shlex.quote(self._remote_path(directory))
+                lines.append(f"if [ -L {quoted} ] || [ -e {quoted} ] && [ ! -d {quoted} ]; then exit 72; fi")
+            cleanup = [
+                '[ -f "$manifest_path" ] || exit 72',
+                'actual=$(sha256sum -- "$manifest_path")',
+                'actual=${actual%% *}',
+                f'if [ "$actual" != {shlex.quote(expected_manifest_hash)} ]; then echo FIESTA_TIER_MANIFEST_MISMATCH >&2; exit 71; fi',
             ]
-            lines.append(f"rm -- {shlex.quote(self._remote_path(object_path / 'manifest.json'))}")
-            directories = sorted(
-                {object_path / PurePosixPath(member).parent for member in manifest["files"] if PurePosixPath(member).parent != PurePosixPath(".")},
-                key=lambda path: len(path.parts),
-                reverse=True,
+            cleanup.extend(
+                f"  rm -f -- {shlex.quote(self._remote_path(object_path / PurePosixPath(member)))}"
+                for member in sorted(manifest_to_delete["files"])
             )
-            lines.extend(
-                f"rmdir -- {shlex.quote(self._remote_path(path))}"
-                for path in directories
+            cleanup.extend(
+                f"  if [ -d {shlex.quote(self._remote_path(directory))} ]; then rmdir -- {shlex.quote(self._remote_path(directory))}; fi"
+                for directory in directories
             )
-            lines.append(f"rmdir -- {shlex.quote(self._remote_path(object_path))}")
-            self._ssh(" && ".join(lines))
+            cleanup.append('unexpected=$(find "$object_path" -mindepth 1 -maxdepth 1 ! -name manifest.json -print -quit)')
+            cleanup.append('[ -z "$unexpected" ] || exit 72')
+            cleanup.append('rm -- "$manifest_path"')
+            lines.append('if [ -e "$manifest_path" ]; then ' + "; ".join(cleanup) + "; fi")
+        lines.append('rmdir -- "$object_path"')
+        result = self._ssh("; ".join(lines), check=False)
+        if result.returncode == 71 and "FIESTA_TIER_MANIFEST_MISMATCH" in result.stderr:
+            raise TierError(f"remote manifest changed before cleanup for {key.name}")
+        if result.returncode == 73:
+            raise TierError("remote writer lock is already present; inspect it before cleanup")
+        if result.returncode != 0:
+            raise TierError(f"remote bundle cleanup failed (exit {result.returncode}); inspect remote state")
 
 
 __all__ = ["OpenSSHConfig", "OpenSSHObjectStore", "OpenSSHTransport", "SSHTransport"]

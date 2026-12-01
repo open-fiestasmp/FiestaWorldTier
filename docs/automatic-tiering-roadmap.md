@@ -101,9 +101,15 @@ automatically.
 The local Python manager now has a subprocess test that terminates restore
 after each atomic bundle-member rename. A fresh manager then verifies the
 `RESTORING` marker and remote object survived and restores every member byte for
-byte. This covers local restore publication boundaries; journal-transition
-crashes, Luna SFTP recovery, and host or power failure still need separate
-coverage.
+byte. A second crash matrix covers marker removal, the `CACHED` journal
+transition, partial remote-member deletion, manifest deletion, and complete
+remote deletion. A fresh manager resumes verified cleanup or records
+`LOCAL_ONLY`; changed local data, corrupt manifests, and unlisted remote files
+are preserved. Both the local fixture store and OpenSSH adapter use resumable,
+hash-guarded cleanup. These fixtures do not cover a real Luna interruption,
+host power loss, or Paper's player-facing recovery path. A `CACHED` region that
+cannot be reconciled is excluded from offload candidates and new offload calls
+refuse it until recovery succeeds.
 
 Before any production eviction is enabled, a disposable copy must pass:
 
@@ -124,7 +130,9 @@ offload is not part of the initial rollout.
 ## Implementation status
 
 - Durable bundle journal, local fixture store, and pinned OpenSSH/SFTP adapter:
-  implemented as a prototype.
+  implemented as a prototype. Restore recovery covers process termination at
+  each local publication and remote cleanup boundary in fixtures; real Luna
+  power-loss recovery remains unverified.
 - Paper demand-restore seam with fail-closed marked recovery: implemented in
   the companion Paper 1.21.11 patch; not installed on Fiesta.
 - Paper region lease and explicit offload API with cross-process lock: implemented

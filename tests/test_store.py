@@ -5,6 +5,7 @@ import os
 import json
 import errno
 import multiprocessing
+import shutil
 import tempfile
 import unittest
 from contextlib import contextmanager, nullcontext
@@ -74,6 +75,71 @@ def _restore_crash_at_member_publish(root, remote, journal, stop_after):
     os._exit(87)
 
 
+def _restore_crash_at_cleanup_boundary(root, remote, journal, boundary):
+    key = RegionKey("overworld", -2, 5)
+    store = DirectoryObjectStore(Path(remote), max_bytes=10_000_000)
+
+    def acquire(_key):
+        return nullcontext(True)
+
+    manager = TierManager(
+        Path(root),
+        Path(journal),
+        store,
+        acquire,
+        local_free_reserve_bytes=0,
+    )
+    if boundary == "marker_removed":
+        remove_marker = manager._remove_remote_marker
+
+        def remove_then_crash(*args, **kwargs):
+            remove_marker(*args, **kwargs)
+            os._exit(86)
+
+        manager._remove_remote_marker = remove_then_crash
+    elif boundary == "cached":
+        set_state = manager._set_state
+
+        def set_then_crash(_key, state, *args, **kwargs):
+            set_state(_key, state, *args, **kwargs)
+            if state == "CACHED":
+                os._exit(86)
+
+        manager._set_state = set_then_crash
+    elif boundary == "partial_delete":
+        def delete_then_crash(_key, *args, **kwargs):
+            manifest = store.read_manifest(_key)
+            member = sorted(manifest["files"])[0]
+            (store._object_path(_key) / member).unlink()
+            os._exit(86)
+
+        store.delete = delete_then_crash
+    elif boundary == "manifest_removed":
+        def delete_then_crash(_key, *args, **kwargs):
+            object_dir = store._object_path(_key)
+            manifest = store.read_manifest(_key)
+            for member in sorted(manifest["files"]):
+                (object_dir / member).unlink()
+            for component in ("region", "entities", "poi"):
+                directory = object_dir / component
+                if directory.exists():
+                    directory.rmdir()
+            store._manifest_path(_key).unlink()
+            os._exit(86)
+
+        store.delete = delete_then_crash
+    elif boundary == "remote_deleted":
+        delete = store.delete
+
+        def delete_then_crash(*args, **kwargs):
+            delete(*args, **kwargs)
+            os._exit(86)
+
+        store.delete = delete_then_crash
+    manager.restore(key)
+    os._exit(87)
+
+
 class RegionTierTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -95,6 +161,21 @@ class RegionTierTests(unittest.TestCase):
 
     def tearDown(self):
         self.temp.cleanup()
+
+    def reset_fixture(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+        shutil.rmtree(self.remote, ignore_errors=True)
+        shutil.rmtree(Path(self.temp.name) / "journal", ignore_errors=True)
+        self.root.mkdir()
+        self.create_bundle()
+        self.store = DirectoryObjectStore(self.remote, max_bytes=10_000_000)
+        self.manager = TierManager(
+            self.root,
+            Path(self.temp.name) / "journal" / "tier.sqlite",
+            self.store,
+            self.lease.acquire,
+            local_free_reserve_bytes=0,
+        )
 
     def create_bundle(self):
         root = self.root / "world"
@@ -585,6 +666,85 @@ class RegionTierTests(unittest.TestCase):
                 self.assertEqual(self.local_contents(), original)
                 self.assertFalse(marker.exists())
                 self.assertFalse(self.store.object_exists(self.key))
+
+    def test_restore_cleanup_recovers_after_crash_at_each_boundary(self):
+        original = self.local_contents()
+        journal = Path(self.temp.name) / "journal" / "tier.sqlite"
+        marker = self.manager._marker_path(self.key)
+
+        for boundary in ("marker_removed", "cached", "partial_delete", "manifest_removed", "remote_deleted"):
+            with self.subTest(boundary=boundary):
+                self.reset_fixture()
+                self.manager.offload(self.key)
+                process = multiprocessing.get_context("fork").Process(
+                    target=_restore_crash_at_cleanup_boundary,
+                    args=(self.root, self.remote, journal, boundary),
+                )
+                process.start()
+                process.join(30)
+                if process.is_alive():
+                    process.terminate()
+                    process.join(5)
+                    self.fail("restore child did not reach its cleanup crash point")
+                self.assertEqual(process.exitcode, 86)
+                self.assertEqual(self.local_contents(), original)
+                self.assertFalse(marker.exists())
+
+                self.manager.recover(self.key)
+
+                self.assertEqual(self.manager.state(self.key), "LOCAL_ONLY")
+                self.assertEqual(self.local_contents(), original)
+                self.assertFalse(marker.exists())
+                self.assertFalse(self.store.object_exists(self.key))
+
+    def test_cached_cleanup_preserves_remote_copy_when_local_bundle_changed(self):
+        original = self.local_contents()
+        journal = Path(self.temp.name) / "journal" / "tier.sqlite"
+        marker = self.manager._marker_path(self.key)
+        self.manager.offload(self.key)
+        process = multiprocessing.get_context("fork").Process(
+            target=_restore_crash_at_cleanup_boundary,
+            args=(self.root, self.remote, journal, "cached"),
+        )
+        process.start()
+        process.join(30)
+        self.assertEqual(process.exitcode, 86)
+
+        changed = b"newer local terrain"
+        (self.root / "world/region/r.-2.5.mca").write_bytes(changed)
+        self.manager.recover(self.key)
+
+        self.assertEqual(self.manager.state(self.key), "CACHED")
+        self.assertEqual((self.root / "world/region/r.-2.5.mca").read_bytes(), changed)
+        self.assertTrue(self.store.object_exists(self.key))
+        self.assertFalse(marker.exists())
+        self.assertNotEqual(self.local_contents(), original)
+
+    def test_cached_cleanup_preserves_unlisted_remote_data_and_manifest(self):
+        self.manager.offload(self.key)
+        object_path = self.store._object_path(self.key)
+        manifest = self.store._manifest_path(self.key)
+        extra = object_path / "unexpected.dat"
+        extra.write_bytes(b"preserve")
+
+        with self.assertRaisesRegex(TierError, "unlisted"):
+            self.manager.restore(self.key)
+
+        self.manager.recover(self.key)
+
+        self.assertEqual(self.manager.state(self.key), "CACHED")
+        self.assertTrue(manifest.is_file())
+        self.assertEqual(extra.read_bytes(), b"preserve")
+        self.assertTrue((object_path / "region" / "r.-2.5.mca").is_file())
+        with self.assertRaisesRegex(TierError, "requires recovery before offload"):
+            self.manager.offload(self.key)
+        with self.assertRaisesRegex(TierError, "requires recovery before offload"):
+            self.manager.snapshot_offload(
+                self.key,
+                "11111111-1111-1111-1111-111111111111",
+                age_seconds=1,
+            )
+        self.assertNotIn(self.key, self.manager.cold_regions(age_seconds=0, now=9_999_999_999))
 
     def test_manifest_change_during_fetch_never_publishes_local_data(self):
         store = MutatingManifestStore(Path(self.temp.name) / "mutating", max_bytes=10_000_000)

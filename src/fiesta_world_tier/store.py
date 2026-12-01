@@ -330,17 +330,86 @@ class DirectoryObjectStore:
     ) -> None:
         with self._lock:
             path = self._object_path(key)
-            if path.exists():
-                if expected_manifest is not None:
-                    current_manifest, current_hash = self.read_manifest_with_hash(key)
-                    if current_manifest != expected_manifest:
-                        raise TierError(f"remote manifest changed before cleanup for {key.name}")
-                    if expected_manifest_hash is not None and current_hash != expected_manifest_hash:
-                        raise TierError(f"remote manifest changed before cleanup for {key.name}")
-                elif expected_manifest_hash is not None and self.manifest_hash(key) != expected_manifest_hash:
-                    raise TierError(f"remote manifest changed before cleanup for {key.name}")
+            if path.is_symlink():
+                raise TierError(f"remote object path is a symlink: {key.name}")
+            if not path.exists():
+                return
+            if not path.is_dir():
+                raise TierError(f"remote object path is not a directory: {key.name}")
+
+            manifest_path = self._manifest_path(key)
+            if manifest_path.is_symlink():
+                raise TierError(f"remote manifest is a symlink: {key.name}")
+            if not manifest_path.exists():
+                if expected_manifest_hash is None and expected_manifest is None:
+                    shutil.rmtree(path)
+                    self._fsync_dir(path.parent)
+                    return
+                try:
+                    path.rmdir()
+                    self._fsync_dir(path.parent)
+                except OSError as exc:
+                    raise TierError(f"remote cleanup is incomplete for {key.name}") from exc
+                return
+
+            if not manifest_path.is_file():
+                raise TierError(f"remote manifest is not a regular file: {key.name}")
+            current_manifest, current_hash = self.read_manifest_with_hash(key)
+            if expected_manifest is not None and current_manifest != expected_manifest:
+                raise TierError(f"remote manifest changed before cleanup for {key.name}")
+            if expected_manifest_hash is not None and current_hash != expected_manifest_hash:
+                raise TierError(f"remote manifest changed before cleanup for {key.name}")
+            if expected_manifest is None and expected_manifest_hash is None:
                 shutil.rmtree(path)
                 self._fsync_dir(path.parent)
+                return
+
+            expected_files = set(current_manifest.get("files", {}))
+            for entry in path.rglob("*"):
+                relative = entry.relative_to(path).as_posix()
+                if entry.is_symlink():
+                    raise TierError(f"remote bundle contains a symbolic link: {relative}")
+                if entry.is_dir():
+                    if relative not in COMPONENTS:
+                        raise TierError(f"remote bundle contains an unlisted directory: {relative}")
+                elif entry.is_file():
+                    if relative != "manifest.json" and relative not in expected_files:
+                        raise TierError(f"remote bundle contains an unlisted file: {relative}")
+                else:
+                    raise TierError(f"remote bundle contains an unsupported entry: {relative}")
+
+            for member in sorted(current_manifest.get("files", {})):
+                if not self._valid_member(key, member):
+                    raise TierError(f"invalid remote bundle member during cleanup: {member}")
+                member_path = path / member
+                if member_path.is_symlink():
+                    raise TierError(f"remote bundle member is a symlink: {member}")
+                if member_path.exists():
+                    if not member_path.is_file():
+                        raise TierError(f"remote bundle member is not a regular file: {member}")
+                    try:
+                        member_path.unlink()
+                        self._fsync_dir(member_path.parent)
+                    except OSError as exc:
+                        raise TierError(f"remote cleanup is incomplete for {key.name}") from exc
+            for component in COMPONENTS:
+                directory = path / component
+                if directory.is_symlink():
+                    raise TierError(f"remote bundle directory is a symlink: {component}")
+                if directory.exists():
+                    try:
+                        directory.rmdir()
+                    except OSError as exc:
+                        raise TierError(f"remote cleanup is incomplete for {key.name}") from exc
+            if any(child != manifest_path for child in path.iterdir()):
+                raise TierError(f"remote cleanup found unlisted files for {key.name}")
+            try:
+                manifest_path.unlink()
+                self._fsync_dir(path)
+                path.rmdir()
+                self._fsync_dir(path.parent)
+            except OSError as exc:
+                raise TierError(f"remote cleanup is incomplete for {key.name}") from exc
 
     @staticmethod
     def _fsync_dir(path: Path) -> None:
@@ -652,9 +721,14 @@ class TierManager:
         cutoff = (time.time() if now is None else now) - age_seconds
         with self._db() as db:
             rows = db.execute("""SELECT dimension,x,z FROM regions
-                WHERE state IN ('LOCAL_ONLY','CACHED') AND last_access<=?
+                WHERE state='LOCAL_ONLY' AND last_access<=?
                 ORDER BY last_access ASC""", (cutoff,)).fetchall()
         return [RegionKey(*row) for row in rows]
+
+    def _require_local_state_for_offload(self, key: RegionKey) -> None:
+        state = self.region_state(key)
+        if state not in (None, "LOCAL_ONLY"):
+            raise TierError(f"region requires recovery before offload ({state}): {key.name}")
 
     def _set_state(self, key: RegionKey, state: str, manifest_hash: str | None = None,
                    error: str | None = None) -> None:
@@ -833,6 +907,7 @@ class TierManager:
             with self.acquire_region_lease(key) as acquired:
                 if not acquired:
                     raise TierError(f"region is busy; refusing snapshot: {key.name}")
+                self._require_local_state_for_offload(key)
                 marker = self._marker_path(key)
                 if marker.exists() or marker.is_symlink():
                     raise TierError(f"region already has a remote-state marker: {key.name}")
@@ -930,6 +1005,7 @@ class TierManager:
     def publish_offload_snapshot(self, key: RegionKey, snapshot_id: str) -> str:
         """Upload and verify an immutable bundle without holding Paper's region lease."""
         with self._operation_lock:
+            self._require_local_state_for_offload(key)
             snapshot_dir, metadata, files = self._read_offload_snapshot(key, snapshot_id)
             marker = self._marker_path(key)
             if marker.exists() or marker.is_symlink():
@@ -956,6 +1032,7 @@ class TierManager:
             with self.acquire_region_lease(key) as acquired:
                 if not acquired:
                     raise TierError(f"region is busy; refusing snapshot finalization: {key.name}")
+                self._require_local_state_for_offload(key)
                 marker = self._marker_path(key)
                 if marker.exists() or marker.is_symlink():
                     raise TierError(f"region already has a remote-state marker: {key.name}")
@@ -1147,6 +1224,7 @@ class TierManager:
             with self.acquire_region_lease(key) as acquired:
                 if not acquired:
                     raise TierError(f"region is busy; refusing offload: {key.name}")
+                self._require_local_state_for_offload(key)
                 bundle = RegionBundle(self.server_root, key)
                 files = bundle.files()
                 self._set_state(key, "UPLOADING")
@@ -1257,6 +1335,69 @@ class TierManager:
     def stored_manifest_hash(self, key: RegionKey) -> str | None:
         return self._stored_manifest_hash(key)
 
+    def _local_bundle_matches_manifest(self, key: RegionKey, manifest: dict) -> bool:
+        entries = manifest.get("files")
+        if not isinstance(entries, dict):
+            return False
+        try:
+            local_files = RegionBundle(self.server_root, key).files()
+        except TierError:
+            return False
+        if set(local_files) != set(entries):
+            return False
+        for member, path in local_files.items():
+            info = entries.get(member)
+            if not isinstance(info, dict) or type(info.get("size")) is not int:
+                return False
+            try:
+                if path.stat().st_size != info["size"] or DirectoryObjectStore._hash(path) != info.get("sha256"):
+                    return False
+            except OSError:
+                return False
+        return True
+
+    def _recover_cached(self, key: RegionKey) -> None:
+        marker = self._marker_path(key)
+        if marker.is_symlink() or marker.exists():
+            raise TierError(f"cached region unexpectedly has a remote marker: {key.name}")
+
+        root = self.server_root / DIMENSION_ROOTS[key.dimension]
+        terrain = root / "region" / f"r.{key.x}.{key.z}.mca"
+        if terrain.is_symlink():
+            raise TierError(f"cached terrain region is a symbolic link: {key.name}")
+        manifest_hash = self._stored_manifest_hash(key)
+        if manifest_hash is None:
+            raise TierError(f"cached region has no journaled manifest checksum: {key.name}")
+        if not terrain.is_file():
+            if self.store.object_exists(key):
+                self.restore(key, expected_manifest_hash=manifest_hash)
+                return
+            raise TierError(f"cached terrain and remote bundle are both missing: {key.name}")
+
+        try:
+            if not self.store.object_exists(key):
+                self._set_state(key, "LOCAL_ONLY")
+                return
+            try:
+                manifest, remote_hash = self.store.read_manifest_with_hash(key)
+            except TierError:
+                self.store.delete(key, expected_manifest_hash=manifest_hash)
+                if not self.store.object_exists(key):
+                    self._set_state(key, "LOCAL_ONLY")
+                return
+            if remote_hash != manifest_hash or not self._local_bundle_matches_manifest(key, manifest):
+                return
+            self.store.delete(
+                key,
+                expected_manifest_hash=manifest_hash,
+                expected_manifest=manifest,
+            )
+            if not self.store.object_exists(key):
+                self._set_state(key, "LOCAL_ONLY")
+        except TierError:
+            # Local terrain is already available; leave ambiguous remote data intact.
+            return
+
     def recover(self, key: RegionKey) -> None:
         state = self.state(key)
         if state == "UPLOADING":
@@ -1267,3 +1408,5 @@ class TierManager:
         elif state == "EVICTING":
             # Re-run the verified remote restore to heal a partially evicted bundle.
             self.restore(key)
+        elif state == "CACHED":
+            self._recover_cached(key)

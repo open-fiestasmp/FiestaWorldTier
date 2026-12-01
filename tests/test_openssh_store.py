@@ -71,43 +71,74 @@ class FakeOpenSSH:
         if command.startswith("set -eu; "):
             assignments = {}
             for part in command.split("; "):
-                if part.startswith(("lock_path=", "manifest_path=")):
+                if part.startswith(("lock_path=", "object_path=", "manifest_path=")):
                     name, value = part.split("=", 1)
                     assignments[name] = shlex.split(value)[0]
             lock_remote = assignments["lock_path"]
+            object_remote = assignments["object_path"]
             manifest_remote = assignments["manifest_path"]
             digest_match = re.search(r"!= ([0-9a-f]{64})", command)
-            if digest_match is None:
-                raise AssertionError("atomic cleanup command omitted its manifest checksum")
+            digest = digest_match.group(1) if digest_match is not None else None
             lock_path = self.path(lock_remote)
             if lock_path.exists():
                 return self.result(73, error="writer lock exists")
             lock_path.mkdir()
             try:
+                object_path = self.path(object_remote)
                 manifest_path = self.path(manifest_remote)
-                encoded = manifest_path.read_bytes()
-                if hashlib.sha256(encoded).hexdigest() != digest_match.group(1):
-                    return self.result(71, error="FIESTA_TIER_MANIFEST_MISMATCH")
-                manifest = json.loads(encoded)
-                object_remote = PurePosixPath(manifest_remote).parent
-                for member in sorted(manifest["files"]):
-                    self.path(str(object_remote / member)).unlink()
-                directories = sorted(
-                    {
-                        PurePosixPath(member).parent
-                        for member in manifest["files"]
-                        if PurePosixPath(member).parent != PurePosixPath(".")
-                    },
-                    key=lambda path: len(path.parts),
-                    reverse=True,
-                )
-                for directory in directories:
-                    self.path(str(object_remote / directory)).rmdir()
-                manifest_path.unlink()
-                self.path(str(object_remote)).rmdir()
+                if object_path.is_symlink():
+                    return self.result(72, error="remote object path is a symlink")
+                if not object_path.exists():
+                    return self.result()
+                if not object_path.is_dir() or manifest_path.is_symlink():
+                    return self.result(72, error="unsafe remote cleanup path")
+                if manifest_path.exists():
+                    if digest is None:
+                        return self.result(72, error="manifest appeared during cleanup")
+                    encoded = manifest_path.read_bytes()
+                    if hashlib.sha256(encoded).hexdigest() != digest:
+                        return self.result(71, error="FIESTA_TIER_MANIFEST_MISMATCH")
+                    manifest = json.loads(encoded)
+                    expected_files = set(manifest["files"])
+                    for entry in object_path.rglob("*"):
+                        relative = entry.relative_to(object_path).as_posix()
+                        if entry.is_symlink():
+                            return self.result(72, error="remote bundle contains a symlink")
+                        if entry.is_dir():
+                            if relative not in {"region", "entities", "poi"}:
+                                return self.result(72, error="unlisted remote bundle directory")
+                        elif entry.is_file():
+                            if relative != "manifest.json" and relative not in expected_files:
+                                return self.result(72, error="unlisted remote bundle file")
+                        else:
+                            return self.result(72, error="unsupported remote bundle entry")
+                    for member in sorted(manifest["files"]):
+                        self.path(str(PurePosixPath(object_remote) / member)).unlink(missing_ok=True)
+                    directories = sorted(
+                        {
+                            PurePosixPath(member).parent
+                            for member in manifest["files"]
+                            if PurePosixPath(member).parent != PurePosixPath(".")
+                        },
+                        key=lambda path: len(path.parts),
+                        reverse=True,
+                    )
+                    for directory in directories:
+                        path = self.path(str(PurePosixPath(object_remote) / directory))
+                        if path.is_symlink():
+                            return self.result(72, error="remote bundle directory is a symlink")
+                        if path.exists():
+                            path.rmdir()
+                    if any(child.name != "manifest.json" for child in object_path.iterdir()):
+                        return self.result(72, error="unlisted remote object files")
+                    manifest_path.unlink()
+                object_path.rmdir()
                 return self.result()
+            except OSError as exc:
+                return self.result(1, error=str(exc))
             finally:
-                lock_path.rmdir()
+                if lock_path.exists():
+                    lock_path.rmdir()
         exists_match = re.fullmatch(
             r"if \[ -L (.*?) \]; then exit 2; elif \[ -e (.*?) \]; then exit 0; else exit 1; fi",
             command,
@@ -563,6 +594,78 @@ class OpenSSHStoreTests(unittest.TestCase):
         self.assertIn("trap cleanup EXIT", command)
         self.assertIn("rmdir --", command)
         self.assertEqual(self.transport.ssh_commands, [])
+        result = subprocess.run(
+            ["sh", "-n", "-c", command],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_cleanup_resumes_after_a_bundle_member_was_already_removed(self):
+        generation, digest = self.store.publish(self.key, self.create_bundle())
+        object_path = self.transport.path(str(self.store._object_path(self.key)))
+        member = sorted(generation["files"])[0]
+        (object_path / member).unlink()
+
+        self.store.delete(
+            self.key,
+            expected_manifest_hash=digest,
+            expected_manifest=generation,
+        )
+
+        self.assertFalse(self.store.object_exists(self.key))
+
+    def test_cleanup_removes_empty_object_left_after_manifest_unlink(self):
+        generation, digest = self.store.publish(self.key, self.create_bundle())
+        object_path = self.transport.path(str(self.store._object_path(self.key)))
+        for member in sorted(generation["files"]):
+            (object_path / member).unlink()
+        for component in ("region", "entities", "poi"):
+            directory = object_path / component
+            if directory.exists():
+                directory.rmdir()
+        (object_path / "manifest.json").unlink()
+
+        self.store.delete(self.key, expected_manifest_hash=digest)
+
+        self.assertFalse(self.store.object_exists(self.key))
+
+    def test_cleanup_preserves_data_when_the_remote_manifest_is_corrupt(self):
+        object_path = self.transport.path(str(self.store._object_path(self.key)))
+        object_path.mkdir(parents=True)
+        manifest_path = object_path / "manifest.json"
+        manifest_path.write_bytes(b"not-json")
+        terrain = object_path / "region" / f"r.{self.key.x}.{self.key.z}.mca"
+        terrain.parent.mkdir()
+        terrain.write_bytes(b"preserve")
+
+        with self.assertRaisesRegex(TierError, "unavailable or corrupt"):
+            self.store.delete(
+                self.key,
+                expected_manifest_hash=hashlib.sha256(b"not-json").hexdigest(),
+            )
+
+        self.assertEqual(terrain.read_bytes(), b"preserve")
+        self.assertEqual(manifest_path.read_bytes(), b"not-json")
+
+    def test_cleanup_preserves_unlisted_remote_files(self):
+        generation, digest = self.store.publish(self.key, self.create_bundle())
+        object_path = self.transport.path(str(self.store._object_path(self.key)))
+        extra = object_path / "unexpected.dat"
+        extra.write_bytes(b"preserve")
+
+        with self.assertRaisesRegex(TierError, "cleanup failed"):
+            self.store.delete(
+                self.key,
+                expected_manifest_hash=digest,
+                expected_manifest=generation,
+            )
+
+        self.assertEqual(extra.read_bytes(), b"preserve")
+        self.assertTrue(object_path.is_dir())
+        self.assertTrue((object_path / "manifest.json").is_file())
+        self.assertTrue((object_path / "region" / f"r.{self.key.x}.{self.key.z}.mca").is_file())
 
     def test_cleanup_known_manifest_refuses_remote_hash_mismatch(self):
         generation, digest = self.store.publish(self.key, self.create_bundle())
