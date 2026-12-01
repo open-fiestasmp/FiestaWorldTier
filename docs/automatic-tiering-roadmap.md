@@ -111,6 +111,12 @@ host power loss, or Paper's player-facing recovery path. A `CACHED` region that
 cannot be reconciled is excluded from offload candidates and new offload calls
 refuse it until recovery succeeds.
 
+The OpenSSH restore retry fixture now writes part of a bundle member into the
+private staging directory before simulating a transient disconnect. A retry
+restores the complete bundle into fresh staging; repeated and non-retryable
+disconnects leave the public destination empty and preserve the remote object.
+This uses the fixture transport, not a Luna outage.
+
 The OpenSSH cleanup shell also runs against a temporary local directory with a
 simulated hangup after one bundle member is removed. Its exit trap releases the
 writer lock, and a fresh store completes cleanup. This checks shell-level

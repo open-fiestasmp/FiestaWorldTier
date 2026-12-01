@@ -346,16 +346,26 @@ class DisconnectingOpenSSH(FakeOpenSSH):
         self.get_disconnects = get_disconnects
         self.fail_fetch = False
         self.retryable = retryable
+        self.partial_stream_bytes = 0
+        self.interrupted_member_bytes = 0
 
     def stream_remote_files(
         self, remote_paths: list[str], targets: list[tuple[Path, int | None]]
     ) -> None:
-        super().stream_remote_files(remote_paths, targets)
         if self.fail_fetch and self.get_disconnects:
+            self.stream_calls.append((list(remote_paths), list(targets)))
             self.get_disconnects -= 1
+            source = self.path(remote_paths[0]).read_bytes()
+            target, _size = targets[0]
+            self.interrupted_member_bytes = len(source)
+            self.partial_stream_bytes = max(1, len(source) // 2)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with target.open("xb") as output:
+                output.write(source[:self.partial_stream_bytes])
             raise TransientSSHError(
-                "simulated SSH disconnect after partial stream", retryable=self.retryable
+                "simulated SSH disconnect during partial stream", retryable=self.retryable
             )
+        super().stream_remote_files(remote_paths, targets)
 
 
 class BlockingPublishOpenSSH(FakeOpenSSH):
@@ -517,6 +527,9 @@ class OpenSSHStoreTests(unittest.TestCase):
             generation,
         )
         self.assertEqual(len(transport.stream_calls), 2)
+        self.assertGreater(transport.partial_stream_bytes, 0)
+        self.assertLess(transport.partial_stream_bytes, transport.interrupted_member_bytes)
+        self.assertEqual(list(destination.glob(".fiesta-fetch-*")), [])
         for member, source in self.create_bundle().items():
             self.assertEqual((destination / member).read_bytes(), source.read_bytes())
         self.assertTrue(store._exists(store._object_path(self.key)))
@@ -538,6 +551,8 @@ class OpenSSHStoreTests(unittest.TestCase):
             )
 
         self.assertEqual(list(destination.iterdir()), [])
+        self.assertGreater(transport.partial_stream_bytes, 0)
+        self.assertLess(transport.partial_stream_bytes, transport.interrupted_member_bytes)
         self.assertTrue(store._exists(store._object_path(self.key)))
 
     def test_fetch_does_not_retry_nonretryable_transport_timeout(self):
@@ -564,6 +579,8 @@ class OpenSSHStoreTests(unittest.TestCase):
             1,
         )
         self.assertEqual(list(destination.iterdir()), [])
+        self.assertGreater(transport.partial_stream_bytes, 0)
+        self.assertLess(transport.partial_stream_bytes, transport.interrupted_member_bytes)
         self.assertTrue(store._exists(store._object_path(self.key)))
 
     def test_cleanup_refuses_a_manifest_changed_after_restore(self):
