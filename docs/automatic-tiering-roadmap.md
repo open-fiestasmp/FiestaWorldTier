@@ -98,6 +98,13 @@ before world I/O starts. On ambiguity, preserve all surviving copies and block
 the affected region. Do not choose a possibly incomplete local or remote copy
 automatically.
 
+The local Python manager now has a subprocess test that terminates restore
+after each atomic bundle-member rename. A fresh manager then verifies the
+`RESTORING` marker and remote object survived and restores every member byte for
+byte. This covers local restore publication boundaries; journal-transition
+crashes, Luna SFTP recovery, and host or power failure still need separate
+coverage.
+
 Before any production eviction is enabled, a disposable copy must pass:
 
 - region lease contention with chunk loads, saves, tickets, and player movement;

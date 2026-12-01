@@ -4,9 +4,10 @@ import sys
 import os
 import json
 import errno
+import multiprocessing
 import tempfile
 import unittest
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from unittest.mock import patch
 
@@ -41,6 +42,36 @@ class MutatingManifestStore(DirectoryObjectStore):
             expected_manifest=manifest,
             expected_manifest_hash=expected_manifest_hash or self.manifest_hash(key),
         )
+
+
+def _restore_crash_at_member_publish(root, remote, journal, stop_after):
+    stage_root = (Path(root) / ".world-tier-stage").resolve()
+    original_replace = os.replace
+    staged_moves = 0
+
+    def replace_then_crash(source, destination):
+        nonlocal staged_moves
+        is_staged = Path(source).resolve().is_relative_to(stage_root)
+        result = original_replace(source, destination)
+        if is_staged:
+            staged_moves += 1
+            if staged_moves == stop_after:
+                os._exit(86)
+        return result
+
+    def acquire(_key):
+        return nullcontext(True)
+
+    manager = TierManager(
+        Path(root),
+        Path(journal),
+        DirectoryObjectStore(Path(remote), max_bytes=10_000_000),
+        acquire,
+        local_free_reserve_bytes=0,
+    )
+    with patch("fiesta_world_tier.store.os.replace", side_effect=replace_then_crash):
+        manager.restore(RegionKey("overworld", -2, 5))
+    os._exit(87)
 
 
 class RegionTierTests(unittest.TestCase):
@@ -522,6 +553,38 @@ class RegionTierTests(unittest.TestCase):
         self.assertEqual(self.local_contents(), original)
         self.assertFalse(marker.exists())
         self.assertFalse(self.store.object_exists(self.key))
+
+    def test_restore_recovers_after_crash_at_every_member_publication(self):
+        original = self.local_contents()
+        journal = Path(self.temp.name) / "journal" / "tier.sqlite"
+        marker = self.root / "world/.world-tier/remote/r.-2.5.json"
+        self.manager.offload(self.key)
+        member_count = len(self.store.read_manifest(self.key)["files"])
+
+        for stop_after in range(1, member_count + 1):
+            with self.subTest(published_members=stop_after):
+                if stop_after > 1:
+                    self.manager.offload(self.key)
+                process = multiprocessing.get_context("fork").Process(
+                    target=_restore_crash_at_member_publish,
+                    args=(self.root, self.remote, journal, stop_after),
+                )
+                process.start()
+                process.join(30)
+                if process.is_alive():
+                    process.terminate()
+                    process.join(5)
+                    self.fail("restore child did not reach its crash point")
+                self.assertEqual(process.exitcode, 86)
+                self.assertEqual(self.manager.state(self.key), "RESTORING")
+                self.assertEqual(json.loads(marker.read_text())["state"], "RESTORING")
+                self.assertTrue(self.store.object_exists(self.key))
+
+                self.manager.recover(self.key)
+
+                self.assertEqual(self.local_contents(), original)
+                self.assertFalse(marker.exists())
+                self.assertFalse(self.store.object_exists(self.key))
 
     def test_manifest_change_during_fetch_never_publishes_local_data(self):
         store = MutatingManifestStore(Path(self.temp.name) / "mutating", max_bytes=10_000_000)
