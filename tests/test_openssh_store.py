@@ -616,6 +616,93 @@ class OpenSSHStoreTests(unittest.TestCase):
 
         self.assertFalse(self.store.object_exists(self.key))
 
+    def test_cleanup_resumes_after_remote_shell_hangup_during_member_removal(self):
+        generation, digest = self.store.publish(self.key, self.create_bundle())
+        fake_object_path = self.transport.path(str(self.store._object_path(self.key)))
+        local_root = self.root / "shell-store"
+        object_relative = self.store._object_path(self.key).relative_to(self.store.root)
+        local_object_path = local_root / Path(*object_relative.parts)
+        local_object_path.parent.mkdir(parents=True)
+        shutil.copytree(fake_object_path, local_object_path)
+
+        remote_root = PurePosixPath(str(local_root))
+        self.store.root = remote_root
+        self.store.objects = remote_root / "objects"
+        self.store.staging = remote_root / ".staging"
+        self.store.lock_path = remote_root / ".writer-lock"
+
+        shim = self.root / "bin"
+        shim.mkdir()
+        marker = self.root / "hangup-sent"
+        rm = shim / "rm"
+        rm.write_text(
+            "#!/bin/sh\n"
+            "/bin/rm \"$@\" || exit $?\n"
+            "if [ ! -e \"$FIXTURE_HUP_SENTINEL\" ]; then\n"
+            "  : > \"$FIXTURE_HUP_SENTINEL\"\n"
+            "  kill -HUP \"$PPID\"\n"
+            "fi\n",
+            encoding="utf-8",
+        )
+        rm.chmod(0o700)
+
+        def run_local_shell(command, *, check=True, env=None):
+            return subprocess.run(
+                ["sh", "-c", command],
+                text=True,
+                capture_output=True,
+                check=False,
+                env=env,
+            )
+
+        interrupted_env = os.environ.copy()
+        interrupted_env["PATH"] = f"{shim}:{interrupted_env['PATH']}"
+        interrupted_env["FIXTURE_HUP_SENTINEL"] = str(marker)
+        with patch.object(
+            self.transport,
+            "run_ssh",
+            side_effect=lambda command, *, check=True: run_local_shell(
+                command, check=check, env=interrupted_env
+            ),
+        ):
+            with self.assertRaisesRegex(TierError, "cleanup failed"):
+                self.store.delete(
+                    self.key,
+                    expected_manifest_hash=digest,
+                    expected_manifest=generation,
+                )
+
+        self.assertTrue(marker.is_file())
+        self.assertTrue((local_object_path / "manifest.json").is_file())
+        self.assertFalse(Path(self.store.lock_path).exists())
+        self.assertLess(
+            len(list(local_object_path.rglob("*.mca")))
+            + len(list(local_object_path.rglob("*.mcc"))),
+            len(generation["files"]),
+        )
+
+        resumed = OpenSSHObjectStore(self.config, self.transport)
+        resumed.root = remote_root
+        resumed.objects = remote_root / "objects"
+        resumed.staging = remote_root / ".staging"
+        resumed.lock_path = remote_root / ".writer-lock"
+        resume_env = os.environ.copy()
+        with patch.object(
+            self.transport,
+            "run_ssh",
+            side_effect=lambda command, *, check=True: run_local_shell(
+                command, check=check, env=resume_env
+            ),
+        ):
+            resumed.delete(
+                self.key,
+                expected_manifest_hash=digest,
+                expected_manifest=generation,
+            )
+
+        self.assertFalse(local_object_path.exists())
+        self.assertFalse(Path(resumed.lock_path).exists())
+
     def test_cleanup_removes_empty_object_left_after_manifest_unlink(self):
         generation, digest = self.store.publish(self.key, self.create_bundle())
         object_path = self.transport.path(str(self.store._object_path(self.key)))

@@ -111,6 +111,11 @@ host power loss, or Paper's player-facing recovery path. A `CACHED` region that
 cannot be reconciled is excluded from offload candidates and new offload calls
 refuse it until recovery succeeds.
 
+The OpenSSH cleanup shell also runs against a temporary local directory with a
+simulated hangup after one bundle member is removed. Its exit trap releases the
+writer lock, and a fresh store completes cleanup. This checks shell-level
+resume behavior, not an actual SSH disconnect or Luna host failure.
+
 Before any production eviction is enabled, a disposable copy must pass:
 
 - region lease contention with chunk loads, saves, tickets, and player movement;
