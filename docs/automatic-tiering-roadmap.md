@@ -117,6 +117,14 @@ restores the complete bundle into fresh staging; repeated and non-retryable
 disconnects leave the public destination empty and preserve the remote object.
 This uses the fixture transport, not a Luna outage.
 
+On 2026-12-01, a real Luna SFTP check used a unique temporary object root and
+a 64 MiB fixture. The client stream was interrupted after 1,179,648 bytes
+reached local staging. The restore retried once and all six bundle members
+matched their source hashes. The remote object was deleted, usage returned to
+zero, and the temporary root was confirmed absent. This tests a client-side
+SSH interruption, not a Luna provider outage, host power loss, or production
+region.
+
 The OpenSSH cleanup shell also runs against a temporary local directory with a
 simulated hangup after one bundle member is removed. Its exit trap releases the
 writer lock, and a fresh store completes cleanup. This checks shell-level
