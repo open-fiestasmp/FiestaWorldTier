@@ -45,6 +45,30 @@ class MutatingManifestStore(DirectoryObjectStore):
         )
 
 
+def _offload_crash_at_member_delete(root, remote, journal, snapshot_id, manifest_hash, stop_after):
+    key = RegionKey("overworld", -2, 5)
+    world_root = (Path(root) / "world").resolve()
+    original_unlink = Path.unlink
+    deleted = 0
+
+    def unlink_then_crash(path, *args, **kwargs):
+        nonlocal deleted
+        result = original_unlink(path, *args, **kwargs)
+        if path.parent.resolve() in {world_root / part for part in ("region", "entities", "poi")}:
+            deleted += 1
+            if deleted == stop_after:
+                os._exit(86)
+        return result
+
+    manager = TierManager(
+        Path(root), Path(journal), DirectoryObjectStore(Path(remote), max_bytes=10_000_000),
+        lambda _key: nullcontext(True), local_free_reserve_bytes=0,
+    )
+    with patch.object(Path, "unlink", unlink_then_crash):
+        manager.finalize_offload_snapshot(key, snapshot_id, manifest_hash, age_seconds=1)
+    os._exit(87)
+
+
 def _restore_crash_at_member_publish(root, remote, journal, stop_after):
     stage_root = (Path(root) / ".world-tier-stage").resolve()
     original_replace = os.replace
@@ -358,6 +382,39 @@ class RegionTierTests(unittest.TestCase):
         self.assertEqual(self.local_contents(), original)
         self.assertFalse(marker.exists())
         self.assertEqual(self.store.usage(), 0)
+
+    def test_staged_offload_recovers_after_crash_at_every_member_deletion(self):
+        original = self.local_contents()
+        member_count = len(original)
+        journal = Path(self.temp.name) / "journal" / "tier.sqlite"
+        snapshot_id = "33345678-1234-1234-1234-123456789abc"
+        for stop_after in range(1, member_count + 1):
+            with self.subTest(deleted_members=stop_after):
+                self.reset_fixture()
+                self.manager.record_access(self.key, when=100)
+                self.manager.snapshot_offload(self.key, snapshot_id, age_seconds=1)
+                manifest_hash = self.manager.publish_offload_snapshot(self.key, snapshot_id)
+                process = multiprocessing.get_context("fork").Process(
+                    target=_offload_crash_at_member_delete,
+                    args=(self.root, self.remote, journal, snapshot_id, manifest_hash, stop_after),
+                )
+                process.start()
+                process.join(30)
+                if process.is_alive():
+                    process.terminate()
+                    process.join(5)
+                    self.fail("offload child did not reach its crash point")
+                self.assertEqual(process.exitcode, 86)
+                self.assertEqual(self.manager.state(self.key), "EVICTING")
+                self.assertTrue(self.manager._marker_path(self.key).is_file())
+                self.assertTrue(self.store.object_exists(self.key))
+
+                self.manager.recover(self.key)
+
+                self.assertEqual(self.manager.state(self.key), "LOCAL_ONLY")
+                self.assertEqual(self.local_contents(), original)
+                self.assertFalse(self.manager._marker_path(self.key).exists())
+                self.assertFalse(self.store.object_exists(self.key))
 
     def test_stale_stage_recovery_deletes_only_unmarked_remote_duplicate(self):
         self.manager.record_access(self.key, when=100)
