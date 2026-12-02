@@ -3,6 +3,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import json
+import multiprocessing
 import os
 import re
 import shlex
@@ -437,6 +438,112 @@ class OpenSSHStoreTests(unittest.TestCase):
             path.write_bytes(content)
             files[member] = path
         return files
+
+    def test_eviction_guard_retains_remote_lock_across_fetch_and_releases_it(self):
+        files = self.create_bundle()
+        manifest, digest = self.store.publish(self.key, files)
+        other = OpenSSHObjectStore(self.config, self.transport)
+        lock = self.transport.path(str(self.store.lock_path))
+        with self.store.eviction_guard():
+            self.assertTrue(lock.is_dir())
+            self.store.fetch(self.key, self.root / "verify", expected_manifest=manifest,
+                             expected_manifest_hash=digest)
+            self.assertTrue(lock.is_dir())
+            with self.assertRaisesRegex(TierError, "writer lock is already present"):
+                other.delete(self.key, expected_manifest_hash=digest, expected_manifest=manifest)
+            self.assertTrue(self.store.object_exists(self.key))
+        self.assertFalse(lock.exists())
+        other.delete(self.key, expected_manifest_hash=digest, expected_manifest=manifest)
+        self.assertFalse(self.store.object_exists(self.key))
+
+    def test_eviction_guard_releases_remote_lock_after_exception(self):
+        self.store._ensure_root()
+        lock = self.transport.path(str(self.store.lock_path))
+        with self.assertRaisesRegex(RuntimeError, "fixture"):
+            with self.store.eviction_guard():
+                self.assertTrue(lock.is_dir())
+                raise RuntimeError("fixture")
+        self.assertFalse(lock.exists())
+
+    def test_remote_eviction_lock_is_retained_on_process_crash(self):
+        self.store._ensure_root()
+        lock = self.transport.path(str(self.store.lock_path))
+
+        def crash():
+            with self.store.eviction_guard():
+                os._exit(86)
+
+        process = multiprocessing.get_context("fork").Process(target=crash)
+        process.start()
+        process.join(5)
+        if process.is_alive():
+            process.terminate()
+            process.join(2)
+            self.fail("child did not reach lock crash point")
+        self.assertEqual(process.exitcode, 86)
+        self.assertTrue(lock.is_dir())
+
+    def test_staged_finalize_holds_remote_lock_through_local_eviction(self):
+        server = self.root / "world-server"
+        for member, source in self.create_bundle().items():
+            target = server / "world" / member
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(source.read_bytes())
+
+        @contextmanager
+        def lease(_key):
+            yield True
+
+        manager = TierManager(server, self.root / "staged-lock.sqlite", self.store, lease,
+                              local_free_reserve_bytes=0)
+        manager.record_access(self.key, when=100)
+        snapshot_id = "12345678-1234-1234-1234-123456789abc"
+        manager.snapshot_offload(self.key, snapshot_id, age_seconds=1)
+        digest = manager.publish_offload_snapshot(self.key, snapshot_id)
+        manifest = self.store.read_manifest(self.key)
+        other = OpenSSHObjectStore(self.config, self.transport)
+        transitions = []
+        original = manager._set_state
+
+        def check_lock(key, state, *args, **kwargs):
+            if state in ("EVICTING", "REMOTE_ONLY"):
+                with self.assertRaisesRegex(TierError, "writer lock is already present"):
+                    other.delete(key, expected_manifest_hash=digest, expected_manifest=manifest)
+                transitions.append(state)
+            return original(key, state, *args, **kwargs)
+
+        with patch.object(manager, "_set_state", side_effect=check_lock):
+            manager.finalize_offload_snapshot(self.key, snapshot_id, digest, age_seconds=1)
+        self.assertEqual(transitions, ["EVICTING", "REMOTE_ONLY"])
+        self.assertEqual(manager.state(self.key), "REMOTE_ONLY")
+        self.assertTrue(self.store.object_exists(self.key))
+
+    def test_busy_remote_lock_fails_finalize_before_local_eviction(self):
+        server = self.root / "busy-server"
+        original = {}
+        for member, source in self.create_bundle().items():
+            target = server / "world" / member
+            target.parent.mkdir(parents=True, exist_ok=True)
+            original[member] = source.read_bytes()
+            target.write_bytes(original[member])
+
+        @contextmanager
+        def lease(_key):
+            yield True
+
+        manager = TierManager(server, self.root / "busy.sqlite", self.store, lease,
+                              local_free_reserve_bytes=0)
+        manager.record_access(self.key, when=100)
+        snapshot_id = "12345678-1234-1234-1234-123456789abc"
+        manager.snapshot_offload(self.key, snapshot_id, age_seconds=1)
+        digest = manager.publish_offload_snapshot(self.key, snapshot_id)
+        self.transport.path(str(self.store.lock_path)).mkdir()
+        with patch("fiesta_world_tier.openssh_store.time.monotonic", side_effect=[0, 31]):
+            with self.assertRaisesRegex(TierError, "writer lock is busy"):
+                manager.finalize_offload_snapshot(self.key, snapshot_id, digest, age_seconds=1)
+        self.assertEqual({m: (server / "world" / m).read_bytes() for m in original}, original)
+        self.assertEqual(manager.state(self.key), "LOCAL_ONLY")
+        self.assertFalse(manager._marker_path(self.key).exists())
 
     def test_remote_bundle_round_trip_and_cleanup(self):
         files = self.create_bundle()

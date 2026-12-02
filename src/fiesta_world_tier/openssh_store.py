@@ -388,6 +388,13 @@ class OpenSSHObjectStore:
         self.lock_path = self.root / ".writer-lock"
         self.transport = transport or OpenSSHTransport(config)
         self._lock = threading.RLock()
+        self._writer_state = threading.local()
+
+    @contextmanager
+    def eviction_guard(self) -> Iterator[None]:
+        """Hold the cooperative remote writer lock through local eviction."""
+        with self._lock, self._remote_writer_lock():
+            yield
 
     @staticmethod
     def _hash(path: Path) -> str:
@@ -452,6 +459,14 @@ class OpenSSHObjectStore:
 
     @contextmanager
     def _remote_writer_lock(self) -> Iterator[None]:
+        depth = getattr(self._writer_state, "depth", 0)
+        if depth:
+            self._writer_state.depth = depth + 1
+            try:
+                yield
+            finally:
+                self._writer_state.depth = depth
+            return
         lock = shlex.quote(str(self.lock_path))
         deadline = time.monotonic() + self.config.lock_timeout_seconds
         while True:
@@ -471,9 +486,11 @@ class OpenSSHObjectStore:
             if time.monotonic() >= deadline:
                 raise TierError("remote writer lock is busy; inspect it before retrying")
             time.sleep(0.5)
+        self._writer_state.depth = 1
         try:
             yield
         finally:
+            self._writer_state.depth = 0
             released = self._ssh(f"rmdir -- {lock}", check=False)
             if released.returncode != 0:
                 raise TierError("could not release remote writer lock; inspect it before retrying")

@@ -7,6 +7,7 @@ import errno
 import multiprocessing
 import shutil
 import tempfile
+import threading
 import unittest
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
@@ -31,6 +32,55 @@ class Lease:
 class BrokenStore(DirectoryObjectStore):
     def publish(self, key, files):
         raise OSError("fixture upload interrupted")
+
+
+def _compete_directory_guard(root, attempted, acquired):
+    other = DirectoryObjectStore(Path(root), max_bytes=1000)
+    attempted.set()
+    with other.eviction_guard():
+        acquired.set()
+
+
+class DirectoryWriterLockTests(unittest.TestCase):
+    def test_eviction_guard_blocks_other_store_until_exit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first = DirectoryObjectStore(root, max_bytes=1000)
+            second = DirectoryObjectStore(root, max_bytes=1000)
+            attempted, acquired = threading.Event(), threading.Event()
+
+            def compete():
+                attempted.set()
+                with second.eviction_guard():
+                    acquired.set()
+
+            with first.eviction_guard():
+                worker = threading.Thread(target=compete, daemon=True)
+                worker.start()
+                self.assertTrue(attempted.wait(2))
+                self.assertFalse(acquired.wait(0.1))
+            self.assertTrue(acquired.wait(2))
+            worker.join(2)
+            self.assertFalse(worker.is_alive())
+
+    def test_eviction_guard_blocks_another_process_until_exit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first = DirectoryObjectStore(root, max_bytes=1000)
+            ctx = multiprocessing.get_context("fork")
+            attempted, acquired = ctx.Event(), ctx.Event()
+            with first.eviction_guard():
+                worker = ctx.Process(target=_compete_directory_guard, args=(root, attempted, acquired))
+                worker.start()
+                self.assertTrue(attempted.wait(2))
+                self.assertFalse(acquired.wait(0.2))
+            worker.join(2)
+            if worker.is_alive():
+                worker.terminate()
+                worker.join(2)
+                self.fail("contender did not acquire lock after release")
+            self.assertEqual(worker.exitcode, 0)
+            self.assertTrue(acquired.is_set())
 
 
 class MutatingManifestStore(DirectoryObjectStore):

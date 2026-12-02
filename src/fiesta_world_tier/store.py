@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import math
@@ -16,7 +17,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from pathlib import PurePosixPath
-from typing import Callable, Iterator, Mapping, Protocol
+from typing import Callable, ContextManager, Iterator, Mapping, Protocol
 
 
 DIMENSION_ROOTS = {
@@ -96,6 +97,7 @@ class RegionBundle:
 class BundleObjectStore(Protocol):
     max_bytes: int
 
+    def eviction_guard(self) -> ContextManager[None]: ...
     def publish(self, key: RegionKey, files: Mapping[str, Path]) -> tuple[dict, str]: ...
     def read_manifest(self, key: RegionKey) -> dict: ...
     def read_manifest_with_hash(self, key: RegionKey) -> tuple[dict, str]: ...
@@ -137,6 +139,39 @@ class DirectoryObjectStore:
         self.objects.mkdir(parents=True, exist_ok=True)
         self.staging.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._writer_state = threading.local()
+
+    @contextmanager
+    def eviction_guard(self) -> Iterator[None]:
+        """Prevent cooperating store instances from changing objects during eviction."""
+        with self._lock:
+            depth = getattr(self._writer_state, "depth", 0)
+            if depth:
+                self._writer_state.depth = depth + 1
+                try:
+                    yield
+                finally:
+                    self._writer_state.depth = depth
+                return
+            fd = os.open(self.root / ".writer-lock", os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            try:
+                deadline = time.monotonic() + 10
+                while True:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= deadline:
+                            raise TierError("local store writer lock is busy; inspect it before retrying")
+                        time.sleep(0.05)
+                self._writer_state.depth = 1
+                try:
+                    yield
+                finally:
+                    self._writer_state.depth = 0
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
 
     def _object_path(self, key: RegionKey) -> Path:
         return self.objects / key.dimension / f"r.{key.x}.{key.z}"
@@ -182,7 +217,7 @@ class DirectoryObjectStore:
         return total
 
     def publish(self, key: RegionKey, files: Mapping[str, Path]) -> tuple[dict, str]:
-        with self._lock:
+        with self.eviction_guard():
             manifest_files: dict[str, dict[str, int | str]] = {}
             before: dict[str, tuple[int, int, int, int]] = {}
             for member, source in sorted(files.items()):
@@ -328,7 +363,7 @@ class DirectoryObjectStore:
         expected_manifest_hash: str | None = None,
         expected_manifest: dict | None = None,
     ) -> None:
-        with self._lock:
+        with self.eviction_guard():
             path = self._object_path(key)
             if path.is_symlink():
                 raise TierError(f"remote object path is a symlink: {key.name}")
@@ -1032,66 +1067,67 @@ class TierManager:
             with self.acquire_region_lease(key) as acquired:
                 if not acquired:
                     raise TierError(f"region is busy; refusing snapshot finalization: {key.name}")
-                self._require_local_state_for_offload(key)
-                marker = self._marker_path(key)
-                if marker.exists() or marker.is_symlink():
-                    raise TierError(f"region already has a remote-state marker: {key.name}")
-                snapshot_dir, metadata, _snapshot_files = self._read_offload_snapshot(key, snapshot_id)
-                local_files = RegionBundle(self.server_root, key).files()
-                entries = metadata["files"]
-                if set(local_files) != set(entries):
-                    raise TierError(f"local bundle members changed after upload: {key.name}")
-                manifest, manifest_hash = self.store.read_manifest_with_hash(key)
-                if manifest_hash != expected_manifest_hash:
-                    raise TierError(f"remote manifest changed before snapshot eviction: {key.name}")
-                manifest_files = manifest.get("files")
-                if not isinstance(manifest_files, dict) or set(manifest_files) != set(entries):
-                    raise TierError(f"remote bundle members do not match the local snapshot: {key.name}")
-                required_bytes = sum(entry["size"] for entry in entries.values())
-                if (shutil.disk_usage(snapshot_dir.parent).free - required_bytes < self.local_free_reserve_bytes
-                        or shutil.disk_usage(self.server_root).free < self.local_free_reserve_bytes):
-                    raise TierError(f"insufficient local free space to verify {key.name} safely")
-                with tempfile.TemporaryDirectory(prefix="restore-verify-", dir=snapshot_dir.parent) as stage:
-                    verified_manifest = self.store.fetch(
-                        key, Path(stage), expected_manifest=manifest,
-                        expected_manifest_hash=expected_manifest_hash,
-                    )
-                    if verified_manifest != manifest:
-                        raise TierError(f"remote manifest changed during verification: {key.name}")
-                    if (shutil.disk_usage(snapshot_dir.parent).free < self.local_free_reserve_bytes
+                with self.store.eviction_guard():
+                    self._require_local_state_for_offload(key)
+                    marker = self._marker_path(key)
+                    if marker.exists() or marker.is_symlink():
+                        raise TierError(f"region already has a remote-state marker: {key.name}")
+                    snapshot_dir, metadata, _snapshot_files = self._read_offload_snapshot(key, snapshot_id)
+                    local_files = RegionBundle(self.server_root, key).files()
+                    entries = metadata["files"]
+                    if set(local_files) != set(entries):
+                        raise TierError(f"local bundle members changed after upload: {key.name}")
+                    manifest, manifest_hash = self.store.read_manifest_with_hash(key)
+                    if manifest_hash != expected_manifest_hash:
+                        raise TierError(f"remote manifest changed before snapshot eviction: {key.name}")
+                    manifest_files = manifest.get("files")
+                    if not isinstance(manifest_files, dict) or set(manifest_files) != set(entries):
+                        raise TierError(f"remote bundle members do not match the local snapshot: {key.name}")
+                    required_bytes = sum(entry["size"] for entry in entries.values())
+                    if (shutil.disk_usage(snapshot_dir.parent).free - required_bytes < self.local_free_reserve_bytes
                             or shutil.disk_usage(self.server_root).free < self.local_free_reserve_bytes):
-                        raise TierError(f"local free-space reserve would be breached by verifying {key.name}")
-                current_manifest, current_hash = self.store.read_manifest_with_hash(key)
-                if current_hash != expected_manifest_hash or current_manifest != manifest:
-                    raise TierError(f"remote manifest changed after verification: {key.name}")
-                current_files = RegionBundle(self.server_root, key).files()
-                if current_files != local_files:
-                    raise TierError(f"local bundle members changed during verification: {key.name}")
-                for member, source in local_files.items():
-                    before = entries[member]["source"]
-                    info = source.stat()
-                    current = {"dev": info.st_dev, "ino": info.st_ino, "size": info.st_size, "mtime_ns": info.st_mtime_ns}
-                    if current != before:
-                        raise TierError(f"region changed while its remote bundle was uploading: {source}")
-                    remote_info = manifest_files[member]
-                    snapshot_info = entries[member]
-                    if (not isinstance(remote_info, dict) or remote_info.get("size") != snapshot_info["size"]
-                            or remote_info.get("sha256") != snapshot_info["sha256"]):
-                        raise TierError(f"remote bundle does not match the staged region: {source}")
-                if metadata.get("published_manifest_sha256") != expected_manifest_hash:
-                    raise TierError("snapshot metadata does not match the published remote manifest")
-                last_access = self.last_access(key)
-                if last_access is None or time.time() - last_access < age_seconds:
-                    raise TierError(f"refusing eviction because region was recently accessed: {key.name}")
+                        raise TierError(f"insufficient local free space to verify {key.name} safely")
+                    with tempfile.TemporaryDirectory(prefix="restore-verify-", dir=snapshot_dir.parent) as stage:
+                        verified_manifest = self.store.fetch(
+                            key, Path(stage), expected_manifest=manifest,
+                            expected_manifest_hash=expected_manifest_hash,
+                        )
+                        if verified_manifest != manifest:
+                            raise TierError(f"remote manifest changed during verification: {key.name}")
+                        if (shutil.disk_usage(snapshot_dir.parent).free < self.local_free_reserve_bytes
+                                or shutil.disk_usage(self.server_root).free < self.local_free_reserve_bytes):
+                            raise TierError(f"local free-space reserve would be breached by verifying {key.name}")
+                    current_manifest, current_hash = self.store.read_manifest_with_hash(key)
+                    if current_hash != expected_manifest_hash or current_manifest != manifest:
+                        raise TierError(f"remote manifest changed after verification: {key.name}")
+                    current_files = RegionBundle(self.server_root, key).files()
+                    if current_files != local_files:
+                        raise TierError(f"local bundle members changed during verification: {key.name}")
+                    for member, source in local_files.items():
+                        before = entries[member]["source"]
+                        info = source.stat()
+                        current = {"dev": info.st_dev, "ino": info.st_ino, "size": info.st_size, "mtime_ns": info.st_mtime_ns}
+                        if current != before:
+                            raise TierError(f"region changed while its remote bundle was uploading: {source}")
+                        remote_info = manifest_files[member]
+                        snapshot_info = entries[member]
+                        if (not isinstance(remote_info, dict) or remote_info.get("size") != snapshot_info["size"]
+                                or remote_info.get("sha256") != snapshot_info["sha256"]):
+                            raise TierError(f"remote bundle does not match the staged region: {source}")
+                    if metadata.get("published_manifest_sha256") != expected_manifest_hash:
+                        raise TierError("snapshot metadata does not match the published remote manifest")
+                    last_access = self.last_access(key)
+                    if last_access is None or time.time() - last_access < age_seconds:
+                        raise TierError(f"refusing eviction because region was recently accessed: {key.name}")
 
-                self._set_state(key, "EVICTING", manifest_hash)
-                self._write_remote_marker(key, manifest_hash)
-                for path in local_files.values():
-                    path.unlink()
-                    self.store._fsync_dir(path.parent)
-                self._set_state(key, "REMOTE_ONLY", manifest_hash)
-                shutil.rmtree(snapshot_dir)
-                self.store._fsync_dir(snapshot_dir.parent)
+                    self._set_state(key, "EVICTING", manifest_hash)
+                    self._write_remote_marker(key, manifest_hash)
+                    for path in local_files.values():
+                        path.unlink()
+                        self.store._fsync_dir(path.parent)
+                    self._set_state(key, "REMOTE_ONLY", manifest_hash)
+                    shutil.rmtree(snapshot_dir)
+                    self.store._fsync_dir(snapshot_dir.parent)
 
     def abort_offload_snapshot(
         self, key: RegionKey, snapshot_id: str, expected_manifest_hash: str | None = None
