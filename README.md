@@ -141,8 +141,11 @@ to the remote files can still invalidate that verification. Cooperating store
 operations hold the remote writer lock throughout verification and local
 eviction. An interrupted process can leave the SSH writer lock behind; inspect
 the remote operation and recover any marked region before removing that lock.
-The lock does not stop external filesystem writes or later corruption. The CLI
-requires proof of Paper's cross-process lock
+The lock does not stop external filesystem writes or later corruption. After
+it is released, another store instance can delete a remote-only bundle even
+while the local journal and marker still need it. A durable remote pin and
+recovery protocol is required before production eviction can be enabled.
+The CLI requires proof of Paper's cross-process lock
 for both lease-bound phases; Java/Python lock interoperation was verified on
 Linux. Staged copies need temporary local disk space, and the planner now
 cleans abandoned stage records after seven days while preserving any marked
