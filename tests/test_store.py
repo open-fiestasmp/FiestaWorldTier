@@ -368,6 +368,163 @@ class RegionTierTests(unittest.TestCase):
         self.assertFalse(self.store.object_exists(self.key))
         self.assertNotEqual(self.local_contents(), original)
 
+    def test_staged_offload_refuses_corrupt_remote_members_before_eviction(self):
+        original = self.local_contents()
+        for member in sorted(original):
+            with self.subTest(member=member):
+                self.reset_fixture()
+                self.manager.record_access(self.key, when=100)
+                snapshot_id = "82345678-1234-1234-1234-123456789abc"
+                self.manager.snapshot_offload(self.key, snapshot_id, age_seconds=1)
+                manifest_hash = self.manager.publish_offload_snapshot(self.key, snapshot_id)
+                remote_member = self.store._object_path(self.key) / member
+                content = remote_member.read_bytes()
+                remote_member.write_bytes(bytes([content[0] ^ 1]) + content[1:])
+                with self.assertRaisesRegex(TierError, "verification failed"):
+                    self.manager.finalize_offload_snapshot(self.key, snapshot_id, manifest_hash, age_seconds=1)
+                self.assertEqual(self.manager.state(self.key), "LOCAL_ONLY")
+                self.assertFalse(self.manager._marker_path(self.key).exists())
+                self.assertEqual(self.local_contents(), original)
+
+    def test_staged_offload_refuses_missing_remote_member_before_eviction(self):
+        original = self.local_contents()
+        self.manager.record_access(self.key, when=100)
+        snapshot_id = "92345678-1234-1234-1234-123456789abc"
+        self.manager.snapshot_offload(self.key, snapshot_id, age_seconds=1)
+        manifest_hash = self.manager.publish_offload_snapshot(self.key, snapshot_id)
+        (self.store._object_path(self.key) / "poi/r.-2.5.mca").unlink()
+        with self.assertRaisesRegex(TierError, "missing"):
+            self.manager.finalize_offload_snapshot(self.key, snapshot_id, manifest_hash, age_seconds=1)
+        self.assertEqual(self.local_contents(), original)
+        self.assertEqual(self.manager.state(self.key), "LOCAL_ONLY")
+        self.assertFalse(self.manager._marker_path(self.key).exists())
+
+    def test_staged_offload_checks_source_again_after_remote_verification(self):
+        self.manager.record_access(self.key, when=100)
+        snapshot_id = "a2345678-1234-1234-1234-123456789abc"
+        self.manager.snapshot_offload(self.key, snapshot_id, age_seconds=1)
+        manifest_hash = self.manager.publish_offload_snapshot(self.key, snapshot_id)
+        source = self.root / "world/region/r.-2.5.mca"
+        fetch = self.store.fetch
+        def fetch_then_change_source(*args, **kwargs):
+            result = fetch(*args, **kwargs)
+            source.write_bytes(b"changed during verification")
+            return result
+        with patch.object(self.store, "fetch", side_effect=fetch_then_change_source):
+            with self.assertRaisesRegex(TierError, "changed while its remote bundle was uploading"):
+                self.manager.finalize_offload_snapshot(self.key, snapshot_id, manifest_hash, age_seconds=1)
+        self.assertEqual(source.read_bytes(), b"changed during verification")
+        self.assertEqual(self.manager.state(self.key), "LOCAL_ONLY")
+        self.assertFalse(self.manager._marker_path(self.key).exists())
+
+    def test_staged_offload_rejects_manifest_change_after_download(self):
+        original = self.local_contents()
+        self.manager.record_access(self.key, when=100)
+        snapshot_id = "e2345678-1234-1234-1234-123456789abc"
+        self.manager.snapshot_offload(self.key, snapshot_id, age_seconds=1)
+        manifest_hash = self.manager.publish_offload_snapshot(self.key, snapshot_id)
+        fetch = self.store.fetch
+        def fetch_then_change_manifest(*args, **kwargs):
+            result = fetch(*args, **kwargs)
+            path = self.store._manifest_path(self.key)
+            data = json.loads(path.read_text())
+            data["extra"] = "changed after download"
+            path.write_text(json.dumps(data))
+            return result
+        with patch.object(self.store, "fetch", side_effect=fetch_then_change_manifest):
+            with self.assertRaisesRegex(TierError, "remote manifest changed after verification"):
+                self.manager.finalize_offload_snapshot(self.key, snapshot_id, manifest_hash, age_seconds=1)
+        self.assertEqual(self.local_contents(), original)
+        self.assertEqual(self.manager.state(self.key), "LOCAL_ONLY")
+        self.assertFalse(self.manager._marker_path(self.key).exists())
+
+    def test_staged_offload_rechecks_local_member_set_after_remote_verification(self):
+        original = self.local_contents()
+        self.manager.record_access(self.key, when=100)
+        snapshot_id = "72345678-1234-1234-1234-123456789abc"
+        self.manager.snapshot_offload(self.key, snapshot_id, age_seconds=1)
+        manifest_hash = self.manager.publish_offload_snapshot(self.key, snapshot_id)
+        extra = self.root / "world/region/c.-63.161.mcc"
+        fetch = self.store.fetch
+        def fetch_then_add_sidecar(*args, **kwargs):
+            result = fetch(*args, **kwargs)
+            extra.write_bytes(b"new sidecar")
+            return result
+        with patch.object(self.store, "fetch", side_effect=fetch_then_add_sidecar):
+            with self.assertRaisesRegex(TierError, "local bundle members changed during verification"):
+                self.manager.finalize_offload_snapshot(self.key, snapshot_id, manifest_hash, age_seconds=1)
+        self.assertEqual(extra.read_bytes(), b"new sidecar")
+        self.assertEqual({k: v for k, v in self.local_contents().items() if k in original}, original)
+        self.assertEqual(self.manager.state(self.key), "LOCAL_ONLY")
+        self.assertFalse(self.manager._marker_path(self.key).exists())
+
+    def test_staged_offload_respects_free_space_for_remote_verification(self):
+        original = self.local_contents()
+        self.manager.record_access(self.key, when=100)
+        snapshot_id = "b2345678-1234-1234-1234-123456789abc"
+        self.manager.snapshot_offload(self.key, snapshot_id, age_seconds=1)
+        manifest_hash = self.manager.publish_offload_snapshot(self.key, snapshot_id)
+        self.manager.local_free_reserve_bytes = shutil.disk_usage(self.root).free
+        with self.assertRaisesRegex(TierError, "insufficient local free space to verify"):
+            self.manager.finalize_offload_snapshot(self.key, snapshot_id, manifest_hash, age_seconds=1)
+        self.assertEqual(self.local_contents(), original)
+        self.assertEqual(self.manager.state(self.key), "LOCAL_ONLY")
+        self.assertFalse(self.manager._marker_path(self.key).exists())
+
+    def test_staged_offload_checks_both_stage_and_server_filesystems(self):
+        original = self.local_contents()
+        for low_path in ("stage", "server"):
+            with self.subTest(low_path=low_path):
+                self.reset_fixture()
+                self.manager.record_access(self.key, when=100)
+                snapshot_id = "f2345678-1234-1234-1234-123456789abc"
+                self.manager.snapshot_offload(self.key, snapshot_id, age_seconds=1)
+                manifest_hash = self.manager.publish_offload_snapshot(self.key, snapshot_id)
+                self.manager.local_free_reserve_bytes = 1000
+                usage = shutil.disk_usage(self.root)
+                def sample(path):
+                    is_stage = Path(path) == self.root / ".world-tier-stage"
+                    free = 999 if (is_stage == (low_path == "stage")) else 1_000_000
+                    return type(usage)(usage.total, usage.used, free)
+                with patch("fiesta_world_tier.store.shutil.disk_usage", side_effect=sample):
+                    with self.assertRaisesRegex(TierError, "insufficient local free space to verify"):
+                        self.manager.finalize_offload_snapshot(self.key, snapshot_id, manifest_hash, age_seconds=1)
+                self.assertEqual(self.local_contents(), original)
+                self.assertEqual(self.manager.state(self.key), "LOCAL_ONLY")
+                self.assertFalse(self.manager._marker_path(self.key).exists())
+
+    def test_staged_offload_preserves_local_files_if_verification_fails(self):
+        original = self.local_contents()
+        self.manager.record_access(self.key, when=100)
+        snapshot_id = "c2345678-1234-1234-1234-123456789abc"
+        self.manager.snapshot_offload(self.key, snapshot_id, age_seconds=1)
+        manifest_hash = self.manager.publish_offload_snapshot(self.key, snapshot_id)
+        with patch.object(self.store, "fetch", side_effect=TierError("remote unavailable")):
+            with self.assertRaisesRegex(TierError, "remote unavailable"):
+                self.manager.finalize_offload_snapshot(self.key, snapshot_id, manifest_hash, age_seconds=1)
+        self.assertEqual(self.local_contents(), original)
+        self.assertEqual(self.manager.state(self.key), "LOCAL_ONLY")
+        self.assertFalse(self.manager._marker_path(self.key).exists())
+        self.assertFalse(list((self.root / ".world-tier-stage").glob("restore-verify-*")))
+
+    def test_staged_offload_rechecks_reserve_after_remote_verification(self):
+        original = self.local_contents()
+        self.manager.record_access(self.key, when=100)
+        snapshot_id = "d2345678-1234-1234-1234-123456789abc"
+        self.manager.snapshot_offload(self.key, snapshot_id, age_seconds=1)
+        manifest_hash = self.manager.publish_offload_snapshot(self.key, snapshot_id)
+        self.manager.local_free_reserve_bytes = 1000
+        usage = shutil.disk_usage(self.root)
+        before = type(usage)(usage.total, usage.used, 1_000_000)
+        after = type(usage)(usage.total, usage.used, 999)
+        with patch("fiesta_world_tier.store.shutil.disk_usage", side_effect=[before, before, after]):
+            with self.assertRaisesRegex(TierError, "reserve would be breached"):
+                self.manager.finalize_offload_snapshot(self.key, snapshot_id, manifest_hash, age_seconds=1)
+        self.assertEqual(self.local_contents(), original)
+        self.assertEqual(self.manager.state(self.key), "LOCAL_ONLY")
+        self.assertFalse(self.manager._marker_path(self.key).exists())
+        self.assertFalse(list((self.root / ".world-tier-stage").glob("restore-verify-*")))
+
     def test_staged_offload_recovers_after_interrupted_local_eviction(self):
         original = self.local_contents()
         self.manager.record_access(self.key, when=100)

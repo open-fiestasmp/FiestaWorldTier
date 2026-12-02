@@ -1047,6 +1047,26 @@ class TierManager:
                 manifest_files = manifest.get("files")
                 if not isinstance(manifest_files, dict) or set(manifest_files) != set(entries):
                     raise TierError(f"remote bundle members do not match the local snapshot: {key.name}")
+                required_bytes = sum(entry["size"] for entry in entries.values())
+                if (shutil.disk_usage(snapshot_dir.parent).free - required_bytes < self.local_free_reserve_bytes
+                        or shutil.disk_usage(self.server_root).free < self.local_free_reserve_bytes):
+                    raise TierError(f"insufficient local free space to verify {key.name} safely")
+                with tempfile.TemporaryDirectory(prefix="restore-verify-", dir=snapshot_dir.parent) as stage:
+                    verified_manifest = self.store.fetch(
+                        key, Path(stage), expected_manifest=manifest,
+                        expected_manifest_hash=expected_manifest_hash,
+                    )
+                    if verified_manifest != manifest:
+                        raise TierError(f"remote manifest changed during verification: {key.name}")
+                    if (shutil.disk_usage(snapshot_dir.parent).free < self.local_free_reserve_bytes
+                            or shutil.disk_usage(self.server_root).free < self.local_free_reserve_bytes):
+                        raise TierError(f"local free-space reserve would be breached by verifying {key.name}")
+                current_manifest, current_hash = self.store.read_manifest_with_hash(key)
+                if current_hash != expected_manifest_hash or current_manifest != manifest:
+                    raise TierError(f"remote manifest changed after verification: {key.name}")
+                current_files = RegionBundle(self.server_root, key).files()
+                if current_files != local_files:
+                    raise TierError(f"local bundle members changed during verification: {key.name}")
                 for member, source in local_files.items():
                     before = entries[member]["source"]
                     info = source.stat()

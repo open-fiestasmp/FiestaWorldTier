@@ -1174,6 +1174,42 @@ class OpenSSHStoreTests(unittest.TestCase):
         )
         self.assertEqual(self.store.usage(), 0)
 
+    def test_staged_finalize_rechecks_remote_sftp_contents(self):
+        server = self.root / "world-server"
+        key_root = server / "world"
+        original = {}
+        for member, source in self.create_bundle().items():
+            target = key_root / member
+            target.parent.mkdir(parents=True, exist_ok=True)
+            original[member] = source.read_bytes()
+            target.write_bytes(original[member])
+
+        @contextmanager
+        def lease(_key):
+            yield True
+
+        manager = TierManager(server, self.root / "staged.sqlite", self.store, lease,
+                              local_free_reserve_bytes=0)
+        manager.record_access(self.key, when=100)
+        snapshot_id = "12345678-1234-1234-1234-123456789abc"
+        manager.snapshot_offload(self.key, snapshot_id, age_seconds=1)
+        manifest_hash = manager.publish_offload_snapshot(self.key, snapshot_id)
+        member = "poi/c.-64.160.mcc"
+        remote_member = self.transport.path(str(self.store._object_path(self.key) / member))
+        content = remote_member.read_bytes()
+        remote_member.write_bytes(bytes([content[0] ^ 1]) + content[1:])
+        with self.assertRaisesRegex(TierError, "checksum|verification"):
+            manager.finalize_offload_snapshot(self.key, snapshot_id, manifest_hash, age_seconds=1)
+        self.assertEqual({m: (key_root / m).read_bytes() for m in original}, original)
+        self.assertEqual(manager.state(self.key), "LOCAL_ONLY")
+        self.assertFalse(manager._marker_path(self.key).exists())
+
+        remote_member.write_bytes(content)
+        manager.finalize_offload_snapshot(self.key, snapshot_id, manifest_hash, age_seconds=1)
+        self.assertEqual(manager.state(self.key), "REMOTE_ONLY")
+        manager.restore(self.key)
+        self.assertEqual({m: (key_root / m).read_bytes() for m in original}, original)
+
     def test_quota_rejection_leaves_no_remote_object(self):
         tiny_config = OpenSSHConfig(
             **{**self.config.__dict__, "max_bytes": 1}

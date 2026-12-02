@@ -134,7 +134,11 @@ companion Paper 1.21.11 patch provides
 marked demand restore, per-region I/O leases, and an experimental
 `offloadRegion(...)` API that copies a bundle under a short Paper lease, uploads
 the independent copy without the lease, then reacquires the lease to verify
-the source and evict it. The CLI requires proof of Paper's cross-process lock
+the source and evict it. Before deletion it downloads and checks the remote
+bundle again while holding the lease. This needs temporary disk space and can
+delay access to the region for the duration of the download. A later change
+to the remote files can still invalidate that verification. The CLI requires
+proof of Paper's cross-process lock
 for both lease-bound phases; Java/Python lock interoperation was verified on
 Linux. Staged copies need temporary local disk space, and the planner now
 cleans abandoned stage records after seven days while preserving any marked
