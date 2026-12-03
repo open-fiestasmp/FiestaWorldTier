@@ -141,10 +141,13 @@ to the remote files can still invalidate that verification. Cooperating store
 operations hold the remote writer lock throughout verification and local
 eviction. An interrupted process can leave the SSH writer lock behind; inspect
 the remote operation and recover any marked region before removing that lock.
-The lock does not stop external filesystem writes or later corruption. After
-it is released, another store instance can delete a remote-only bundle even
-while the local journal and marker still need it. A durable remote pin and
-recovery protocol is required before production eviction can be enabled.
+Remote-only bundles now have a manifest-bound pin under `.pins/`. Publishing
+for offload creates the pin under the writer lock; cleanup refuses to delete a
+pinned generation. Restore releases it only after local files, marker removal,
+and the cached journal state are durable. Recovery also reconciles pins left by
+interrupted operations. The local and OpenSSH fixtures cover competing store
+instances, including a restore paused after fetch. This does not prevent
+non-cooperating filesystem writes or later storage corruption.
 The CLI requires proof of Paper's cross-process lock
 for both lease-bound phases; Java/Python lock interoperation was verified on
 Linux. Staged copies need temporary local disk space, and the planner now

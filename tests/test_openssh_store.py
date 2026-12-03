@@ -72,12 +72,13 @@ class FakeOpenSSH:
         if command.startswith("set -eu; "):
             assignments = {}
             for part in command.split("; "):
-                if part.startswith(("lock_path=", "object_path=", "manifest_path=")):
+                if part.startswith(("lock_path=", "object_path=", "manifest_path=", "pin_path=")):
                     name, value = part.split("=", 1)
                     assignments[name] = shlex.split(value)[0]
             lock_remote = assignments["lock_path"]
             object_remote = assignments["object_path"]
             manifest_remote = assignments["manifest_path"]
+            pin_remote = assignments["pin_path"]
             digest_match = re.search(r"!= ([0-9a-f]{64})", command)
             digest = digest_match.group(1) if digest_match is not None else None
             lock_path = self.path(lock_remote)
@@ -87,6 +88,11 @@ class FakeOpenSSH:
             try:
                 object_path = self.path(object_remote)
                 manifest_path = self.path(manifest_remote)
+                pin_path = self.path(pin_remote)
+                if pin_path.is_symlink():
+                    return self.result(72, error="remote recovery pin is a symlink")
+                if pin_path.exists():
+                    return self.result(74, error="remote object is pinned for recovery")
                 if object_path.is_symlink():
                     return self.result(72, error="remote object path is a symlink")
                 if not object_path.exists():
@@ -208,6 +214,8 @@ class FakeOpenSSH:
                     output += self.path(args[-1]).read_bytes()[:limit].decode("utf-8")
                 elif args[0] == "rmdir":
                     self.path(args[-1]).rmdir()
+                elif args[0] == "sync":
+                    continue
                 elif args[0] == "rm":
                     candidate = self.path(args[-1])
                     if "-rf" in args:
@@ -438,6 +446,22 @@ class OpenSSHStoreTests(unittest.TestCase):
             path.write_bytes(content)
             files[member] = path
         return files
+
+    def test_remote_only_pin_blocks_other_store_cleanup_until_unpinned(self):
+        files = self.create_bundle()
+        _manifest, digest = self.store.publish(self.key, files, pin=True)
+        other = OpenSSHObjectStore(self.config, self.transport)
+        pin_path = self.transport.path(str(self.store._pin_path(self.key)))
+
+        self.assertEqual(self.store._read_pin_hash_unlocked(self.key), digest)
+        with self.assertRaisesRegex(TierError, "pinned for recovery"):
+            other.delete(self.key, expected_manifest_hash=digest)
+        self.assertTrue(self.store.object_exists(self.key))
+
+        self.store.unpin(self.key, digest)
+        self.assertFalse(pin_path.exists())
+        other.delete(self.key, expected_manifest_hash=digest)
+        self.assertFalse(self.store.object_exists(self.key))
 
     def test_eviction_guard_retains_remote_lock_across_fetch_and_releases_it(self):
         files = self.create_bundle()
@@ -753,6 +777,7 @@ class OpenSSHStoreTests(unittest.TestCase):
         self.store.root = remote_root
         self.store.objects = remote_root / "objects"
         self.store.staging = remote_root / ".staging"
+        self.store.pins = remote_root / ".pins"
         self.store.lock_path = remote_root / ".writer-lock"
 
         shim = self.root / "bin"
@@ -809,6 +834,7 @@ class OpenSSHStoreTests(unittest.TestCase):
         resumed.root = remote_root
         resumed.objects = remote_root / "objects"
         resumed.staging = remote_root / ".staging"
+        resumed.pins = remote_root / ".pins"
         resumed.lock_path = remote_root / ".writer-lock"
         resume_env = os.environ.copy()
         with patch.object(

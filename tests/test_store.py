@@ -30,7 +30,7 @@ class Lease:
 
 
 class BrokenStore(DirectoryObjectStore):
-    def publish(self, key, files):
+    def publish(self, key, files, *, pin=False):
         raise OSError("fixture upload interrupted")
 
 
@@ -321,6 +321,71 @@ class RegionTierTests(unittest.TestCase):
         self.assertEqual(self.store.usage(), 0)
         self.assertFalse(marker.exists())
         self.assertEqual(self.lease.calls, 2)
+
+    def test_remote_only_bundle_is_pinned_until_restore_is_durable(self):
+        self.manager.offload(self.key)
+        digest = self.manager.stored_manifest_hash(self.key)
+
+        self.assertEqual(self.store._read_pin_hash(self.key), digest)
+        with self.assertRaisesRegex(TierError, "pinned for recovery"):
+            self.store.delete(self.key, expected_manifest_hash=digest)
+        self.assertTrue(self.store.object_exists(self.key))
+
+        self.manager.restore(self.key)
+
+        self.assertEqual(self.manager.state(self.key), "LOCAL_ONLY")
+        self.assertIsNone(self.store._read_pin_hash(self.key))
+        self.assertFalse(self.store.object_exists(self.key))
+
+    def test_remote_pin_prevents_delete_between_fetch_and_local_publication(self):
+        fetch_completed = threading.Event()
+        allow_restore = threading.Event()
+
+        class BlockingFetchStore(DirectoryObjectStore):
+            def fetch(self, key, destination, *, expected_manifest=None, expected_manifest_hash=None):
+                manifest = super().fetch(
+                    key,
+                    destination,
+                    expected_manifest=expected_manifest,
+                    expected_manifest_hash=expected_manifest_hash,
+                )
+                fetch_completed.set()
+                if not allow_restore.wait(5):
+                    raise TimeoutError("fixture did not release restore")
+                return manifest
+
+        store = BlockingFetchStore(self.remote, max_bytes=10_000_000)
+        manager = TierManager(
+            self.root,
+            Path(self.temp.name) / "journal" / "tier.sqlite",
+            store,
+            self.lease.acquire,
+            local_free_reserve_bytes=0,
+        )
+        manager.offload(self.key)
+        digest = manager.stored_manifest_hash(self.key)
+        failure = []
+
+        def restore():
+            try:
+                manager.restore(self.key)
+            except Exception as exc:
+                failure.append(exc)
+
+        worker = threading.Thread(target=restore)
+        worker.start()
+        self.assertTrue(fetch_completed.wait(5))
+        other_store = DirectoryObjectStore(self.remote, max_bytes=10_000_000)
+        with self.assertRaisesRegex(TierError, "pinned for recovery"):
+            other_store.delete(self.key, expected_manifest_hash=digest)
+        self.assertTrue(store.object_exists(self.key))
+
+        allow_restore.set()
+        worker.join(5)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(failure, [])
+        self.assertEqual(manager.state(self.key), "LOCAL_ONLY")
+        self.assertFalse(store.object_exists(self.key))
 
     def test_publish_manifest_uses_bundle_member_name(self):
         files = RegionBundle(self.root, self.key).files()
@@ -1012,6 +1077,10 @@ class RegionTierTests(unittest.TestCase):
                 self.assertEqual(process.exitcode, 86)
                 self.assertEqual(self.local_contents(), original)
                 self.assertFalse(marker.exists())
+                digest = self.manager.stored_manifest_hash(self.key)
+                if boundary in ("marker_removed", "cached"):
+                    with self.assertRaisesRegex(TierError, "pinned for recovery"):
+                        self.store.delete(self.key, expected_manifest_hash=digest)
 
                 self.manager.recover(self.key)
 

@@ -98,7 +98,11 @@ class BundleObjectStore(Protocol):
     max_bytes: int
 
     def eviction_guard(self) -> ContextManager[None]: ...
-    def publish(self, key: RegionKey, files: Mapping[str, Path]) -> tuple[dict, str]: ...
+    def publish(
+        self, key: RegionKey, files: Mapping[str, Path], *, pin: bool = False
+    ) -> tuple[dict, str]: ...
+    def pin(self, key: RegionKey, expected_manifest_hash: str) -> None: ...
+    def unpin(self, key: RegionKey, expected_manifest_hash: str) -> None: ...
     def read_manifest(self, key: RegionKey) -> dict: ...
     def read_manifest_with_hash(self, key: RegionKey) -> tuple[dict, str]: ...
     def manifest_hash(self, key: RegionKey) -> str: ...
@@ -179,6 +183,89 @@ class DirectoryObjectStore:
     def _manifest_path(self, key: RegionKey) -> Path:
         return self._object_path(key) / "manifest.json"
 
+    def _pin_path(self, key: RegionKey) -> Path:
+        pins = self.root / ".pins"
+        dimension = pins / key.dimension
+        for directory in (pins, dimension):
+            if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
+                raise TierError(f"unsafe remote pin directory for {key.name}")
+            if directory.exists() and not directory.resolve().is_relative_to(self.root):
+                raise TierError(f"remote pin directory escapes the object store for {key.name}")
+        return dimension / f"r.{key.x}.{key.z}.json"
+
+    def _read_pin_hash(self, key: RegionKey) -> str | None:
+        path = self._pin_path(key)
+        if not path.exists() and not path.is_symlink():
+            return None
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 4096:
+            raise TierError(f"remote recovery pin is invalid for {key.name}")
+        try:
+            pin = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise TierError(f"remote recovery pin is invalid for {key.name}") from exc
+        if (not isinstance(pin, dict) or set(pin) != {"format", "manifest_sha256"}
+                or pin.get("format") != 1
+                or not re.fullmatch(r"[0-9a-f]{64}", str(pin.get("manifest_sha256", "")))):
+            raise TierError(f"remote recovery pin is invalid for {key.name}")
+        return pin["manifest_sha256"]
+
+    def _pin_unlocked(self, key: RegionKey, expected_manifest_hash: str) -> None:
+        if not re.fullmatch(r"[0-9a-f]{64}", expected_manifest_hash):
+            raise TierError("invalid recovery-pin manifest checksum")
+        _manifest, current_hash = self.read_manifest_with_hash(key)
+        if current_hash != expected_manifest_hash:
+            raise TierError(f"remote manifest changed before recovery pin for {key.name}")
+        current_pin = self._read_pin_hash(key)
+        if current_pin is not None:
+            if current_pin != expected_manifest_hash:
+                raise TierError(f"remote object is pinned to another generation for {key.name}")
+            return
+
+        pin_path = self._pin_path(key)
+        pin_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if pin_path.parent.is_symlink() or not pin_path.parent.resolve().is_relative_to(self.root):
+            raise TierError(f"unsafe remote recovery-pin path for {key.name}")
+        encoded = (json.dumps(
+            {"format": 1, "manifest_sha256": expected_manifest_hash}, sort_keys=True, separators=(",", ":")
+        ) + "\n").encode("utf-8")
+        temporary = pin_path.with_name(pin_path.name + ".tmp-" + uuid.uuid4().hex)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            descriptor = os.open(temporary, flags, 0o600)
+            with os.fdopen(descriptor, "wb") as output:
+                output.write(encoded)
+                output.flush()
+                os.fsync(output.fileno())
+            try:
+                os.link(temporary, pin_path, follow_symlinks=False)
+            except FileExistsError:
+                if self._read_pin_hash(key) != expected_manifest_hash:
+                    raise TierError(f"remote object was pinned to another generation for {key.name}")
+            else:
+                self._fsync_dir(pin_path.parent)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    def _unpin_unlocked(self, key: RegionKey, expected_manifest_hash: str) -> None:
+        if not re.fullmatch(r"[0-9a-f]{64}", expected_manifest_hash):
+            raise TierError("invalid recovery-pin manifest checksum")
+        current_pin = self._read_pin_hash(key)
+        if current_pin is None:
+            return
+        if current_pin != expected_manifest_hash:
+            raise TierError(f"remote recovery pin changed before release for {key.name}")
+        path = self._pin_path(key)
+        path.unlink()
+        self._fsync_dir(path.parent)
+
+    def pin(self, key: RegionKey, expected_manifest_hash: str) -> None:
+        with self.eviction_guard():
+            self._pin_unlocked(key, expected_manifest_hash)
+
+    def unpin(self, key: RegionKey, expected_manifest_hash: str) -> None:
+        with self.eviction_guard():
+            self._unpin_unlocked(key, expected_manifest_hash)
+
     def object_exists(self, key: RegionKey) -> bool:
         path = self._object_path(key)
         if path.is_symlink():
@@ -216,7 +303,11 @@ class DirectoryObjectStore:
                         total += path.stat().st_size
         return total
 
-    def publish(self, key: RegionKey, files: Mapping[str, Path]) -> tuple[dict, str]:
+    def publish(
+        self, key: RegionKey, files: Mapping[str, Path], *, pin: bool = False
+    ) -> tuple[dict, str]:
+        if type(pin) is not bool:
+            raise ValueError("pin must be a boolean")
         with self.eviction_guard():
             manifest_files: dict[str, dict[str, int | str]] = {}
             before: dict[str, tuple[int, int, int, int]] = {}
@@ -271,10 +362,14 @@ class DirectoryObjectStore:
                     existing = self.verify(key)
                     if existing == generation:
                         shutil.rmtree(stage)
+                        if pin:
+                            self._pin_unlocked(key, manifest_hash)
                         return generation, manifest_hash
                     raise TierError(f"remote object already exists with different contents: {key.name}")
                 os.replace(stage, final)
                 self._fsync_dir(final.parent)
+                if pin:
+                    self._pin_unlocked(key, manifest_hash)
                 return generation, manifest_hash
             except Exception:
                 if stage.exists():
@@ -364,6 +459,8 @@ class DirectoryObjectStore:
         expected_manifest: dict | None = None,
     ) -> None:
         with self.eviction_guard():
+            if self._read_pin_hash(key) is not None:
+                raise TierError(f"remote object is pinned for recovery: {key.name}")
             path = self._object_path(key)
             if path.is_symlink():
                 raise TierError(f"remote object path is a symlink: {key.name}")
@@ -1049,7 +1146,7 @@ class TierManager:
             if set(local_files) != set(files):
                 raise TierError(f"local bundle members changed after snapshot: {key.name}")
 
-            manifest, manifest_hash = self.store.publish(key, files)
+            manifest, manifest_hash = self.store.publish(key, files, pin=True)
             if not re.fullmatch(r"[0-9a-f]{64}", manifest_hash):
                 raise TierError("remote object store returned an invalid manifest checksum")
             metadata["published_manifest_sha256"] = manifest_hash
@@ -1159,6 +1256,7 @@ class TierManager:
                     _manifest, remote_hash = self.store.read_manifest_with_hash(key)
                     if expected_manifest_hash is not None and remote_hash != expected_manifest_hash:
                         raise TierError("remote object hash does not match the expected snapshot")
+                    self.store.unpin(key, remote_hash)
                     self.store.delete(key, expected_manifest_hash=remote_hash)
                     if self.state(key) in ("UPLOADING", "EVICTING"):
                         self._set_state(key, "LOCAL_ONLY", error="aborted interrupted snapshot upload")
@@ -1285,7 +1383,7 @@ class TierManager:
                 files = bundle.files()
                 self._set_state(key, "UPLOADING")
                 try:
-                    _, manifest_hash = self.store.publish(key, files)
+                    _, manifest_hash = self.store.publish(key, files, pin=True)
                 except Exception as exc:
                     self._set_state(key, "LOCAL_ONLY", error=type(exc).__name__)
                     raise
@@ -1338,6 +1436,7 @@ class TierManager:
                     raise TierError(f"remote manifest has invalid sizes for {key.name}")
                 if shutil.disk_usage(self.server_root).free - required_bytes < self.local_free_reserve_bytes:
                     raise TierError(f"insufficient local free space to restore {key.name} safely")
+                self.store.pin(key, expected_manifest_hash)
                 self._set_state(key, "RESTORING")
                 self._set_remote_marker_restoring(key, expected_manifest_hash)
                 stage_root = self.server_root / ".world-tier-stage"
@@ -1370,6 +1469,7 @@ class TierManager:
                     # copy, never a marker pointing at an already-deleted object.
                     self._remove_remote_marker(key, expected_manifest_hash)
                     self._set_state(key, "CACHED")
+                    self.store.unpin(key, expected_manifest_hash)
                     self.store.delete(
                         key,
                         expected_manifest_hash=expected_manifest_hash,
@@ -1432,6 +1532,7 @@ class TierManager:
 
         try:
             if not self.store.object_exists(key):
+                self.store.unpin(key, manifest_hash)
                 self._set_state(key, "LOCAL_ONLY")
                 return
             try:
@@ -1443,6 +1544,7 @@ class TierManager:
                 return
             if remote_hash != manifest_hash or not self._local_bundle_matches_manifest(key, manifest):
                 return
+            self.store.unpin(key, manifest_hash)
             self.store.delete(
                 key,
                 expected_manifest_hash=manifest_hash,
@@ -1457,6 +1559,18 @@ class TierManager:
     def recover(self, key: RegionKey) -> None:
         state = self.state(key)
         if state == "UPLOADING":
+            if self.store.object_exists(key):
+                try:
+                    manifest, manifest_hash = self.store.read_manifest_with_hash(key)
+                    if self._local_bundle_matches_manifest(key, manifest):
+                        self.store.unpin(key, manifest_hash)
+                        self.store.delete(
+                            key,
+                            expected_manifest_hash=manifest_hash,
+                            expected_manifest=manifest,
+                        )
+                except TierError:
+                    pass
             # Uploading never removes local data; restart from the safe local copy.
             self._set_state(key, "LOCAL_ONLY", error="recovered interrupted upload")
         elif state in ("REMOTE_ONLY", "RESTORING"):
