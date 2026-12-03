@@ -179,8 +179,10 @@ offload is not part of the initial rollout.
   lease, then reacquires it to recheck age and source identity before eviction.
   The scheduler now also checks Chunky's generation and trim task maps before
   planning and before each candidate; an active task or unreadable API state
-  blocks that pass. Focused guard fixtures pass; the full Paper integration
-  build and CI check for this change are pending.
+  blocks that pass. The focused guard fixture, checksum fixture, full Paper
+  build, restore-failure cases, and disposable client cold-chunk recovery all
+  passed in CI on 2026-12-04. That CI run did not load Chunky during the Paper
+  integration; the task-state behavior was checked by its focused fixture.
   A player can use the local region during upload; access or changes cancel
   eviction. A disposable Paper 1.21.11 run requested a saved diamond-block
   chunk during an 8-second upload; eviction was canceled, the local region
