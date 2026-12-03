@@ -159,11 +159,15 @@ offload is not part of the initial rollout.
 
 - Durable bundle journal, local fixture store, and pinned OpenSSH/SFTP adapter:
   implemented as a prototype. Restore recovery covers process termination at
-  each local publication and remote cleanup boundary in fixtures. Manifest-
-  bound remote pins now prevent cooperating store instances from cleaning up
-  a bundle needed by a remote-only journal entry. The new cross-store race
-  fixtures pass; real Luna concurrency and power-loss recovery remain
-  unverified.
+  each local publication and remote cleanup boundary in fixtures. Each journal
+  has a manifest-bound owner pin, so one store instance cannot remove a bundle
+  another remote-only journal still needs. The Python suite covers concurrent
+  owners, interrupted pin writes, and restore cleanup; all 168 tests pass on
+  the reconciled draft branch. Existing pins from the earlier `.pins/` format
+  remain deletion blockers pending explicit recovery. Real Luna pin/fsync
+  behavior, non-cooperating writers, and power-loss recovery remain
+  unverified. Production eviction is
+  still disabled.
 - Paper demand-restore seam with fail-closed marked recovery: implemented in
   the companion Paper 1.21.11 patch; not installed on Fiesta.
 - Paper region lease and explicit offload API with cross-process lock: implemented

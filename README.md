@@ -141,13 +141,18 @@ to the remote files can still invalidate that verification. Cooperating store
 operations hold the remote writer lock throughout verification and local
 eviction. An interrupted process can leave the SSH writer lock behind; inspect
 the remote operation and recover any marked region before removing that lock.
-Remote-only bundles now have a manifest-bound pin under `.pins/`. Publishing
-for offload creates the pin under the writer lock; cleanup refuses to delete a
-pinned generation. Restore releases it only after local files, marker removal,
-and the cached journal state are durable. Recovery also reconciles pins left by
-interrupted operations. The local and OpenSSH fixtures cover competing store
-instances, including a restore paused after fetch. This does not prevent
-non-cooperating filesystem writes or later storage corruption.
+Each tier journal now has its own durable pin for every remote-only bundle.
+The pin records the manifest hash; its owner ID is stored in the journal and
+bound to that machine and server root. Cleanup holds the shared writer lock and
+refuses to remove an object while any owner pin remains. A restore releases
+only its own pin after the local files, marker, and journal state are durable.
+Objects with a pin from the earlier `.pins/` layout remain undeletable until
+that legacy pin is explicitly resolved; the owner-pin change does not treat an
+old recovery record as disposable.
+The local and OpenSSH fixtures cover two owners sharing an object, interrupted
+pin operations, and a restore paused after fetch. These tests do not verify
+Luna's filesystem durability or protect against non-cooperating filesystem
+writes. Production eviction remains disabled.
 The CLI requires proof of Paper's cross-process lock
 for both lease-bound phases; Java/Python lock interoperation was verified on
 Linux. Staged copies need temporary local disk space, and the planner now

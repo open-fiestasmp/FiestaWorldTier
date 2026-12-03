@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Iterator, Mapping, Protocol, Sequence
 
-from .store import DirectoryObjectStore, RegionKey, TierError
+from .store import DirectoryObjectStore, ObjectPinnedError, RegionKey, TierError
 
 MAX_MANIFEST_BYTES = 1024 * 1024
 MAX_BUNDLE_FILES = 4096
@@ -385,7 +385,6 @@ class OpenSSHObjectStore:
         self.root = config.remote_root
         self.objects = self.root / "objects"
         self.staging = self.root / ".staging"
-        self.pins = self.root / ".pins"
         self.lock_path = self.root / ".writer-lock"
         self.transport = transport or OpenSSHTransport(config)
         self._lock = threading.RLock()
@@ -394,8 +393,10 @@ class OpenSSHObjectStore:
     @contextmanager
     def eviction_guard(self) -> Iterator[None]:
         """Hold the cooperative remote writer lock through local eviction."""
-        with self._lock, self._remote_writer_lock():
-            yield
+        with self._lock:
+            self._ensure_root()
+            with self._remote_writer_lock():
+                yield
 
     @staticmethod
     def _hash(path: Path) -> str:
@@ -504,8 +505,80 @@ class OpenSSHObjectStore:
     def _manifest_path(self, key: RegionKey) -> PurePosixPath:
         return self._object_path(key) / "manifest.json"
 
-    def _pin_path(self, key: RegionKey) -> PurePosixPath:
-        return self.pins / key.dimension / f"r.{key.x}.{key.z}.json"
+    def _sync_remote_directory(self, path: PurePosixPath) -> None:
+        script = (
+            "import os,sys\n"
+            "fd=os.open(sys.argv[1],os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)\n"
+            "try: os.fsync(fd)\n"
+            "finally: os.close(fd)\n"
+        )
+        self._ssh("python3 -c " + shlex.quote(script) + " " + shlex.quote(self._remote_path(path)))
+
+    def _sync_remote_stage(self, path: PurePosixPath) -> None:
+        script = (
+            "import os,stat,sys\n"
+            "root=sys.argv[1]\n"
+            "if os.path.islink(root) or not os.path.isdir(root): raise ValueError('invalid stage')\n"
+            "for current,dirs,files in os.walk(root,topdown=False,followlinks=False):\n"
+            " for name in dirs:\n"
+            "  if os.path.islink(os.path.join(current,name)): raise ValueError('symlink directory')\n"
+            " for name in files:\n"
+            "  fd=os.open(os.path.join(current,name),os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)\n"
+            "  try:\n"
+            "   if not stat.S_ISREG(os.fstat(fd).st_mode): raise ValueError('non-regular file')\n"
+            "   os.fsync(fd)\n"
+            "  finally: os.close(fd)\n"
+            " fd=os.open(current,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)\n"
+            " try: os.fsync(fd)\n"
+            " finally: os.close(fd)\n"
+        )
+        self._ssh("python3 -c " + shlex.quote(script) + " " + shlex.quote(self._remote_path(path)))
+
+    def pin_object(self, key: RegionKey, expected_manifest_hash: str, owner_id: str) -> None:
+        """Durably protect a verified remote object from cooperating cleanup."""
+        if not re.fullmatch(r"[0-9a-f]{64}", expected_manifest_hash) or not re.fullmatch(r"[0-9a-f]{32}", owner_id):
+            raise TierError("invalid pin identity or manifest checksum")
+        with self.eviction_guard():
+            _manifest, actual = self.read_manifest_with_hash(key)
+            if actual != expected_manifest_hash:
+                raise TierError(f"remote manifest changed before pinning: {key.name}")
+            pin = self._remote_path(self._object_path(key) / f".fiesta-pin-{owner_id}")
+            script = (
+                "import os,stat,sys\n"
+                "p=sys.argv[1]; value=sys.argv[2].encode('ascii')+b'\\n'\n"
+                "try:\n fd=os.open(p,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)\n"
+                "except FileExistsError:\n"
+                " fd=os.open(p,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)\n"
+                " with os.fdopen(fd,'rb') as f:\n"
+                "  if not stat.S_ISREG(os.fstat(f.fileno()).st_mode) or f.read(66)!=value: sys.exit(1)\n"
+                "  os.fsync(f.fileno())\n"
+                "else:\n"
+                " with os.fdopen(fd,'wb') as f:\n"
+                "  if f.write(value)!=len(value): sys.exit(1)\n"
+                "  f.flush(); os.fsync(f.fileno())\n"
+                "d=os.open(os.path.dirname(p),os.O_RDONLY|os.O_DIRECTORY); os.fsync(d); os.close(d)\n"
+            )
+            self._ssh("python3 -c " + shlex.quote(script) + " " + shlex.quote(pin) + " " + shlex.quote(actual))
+
+    def unpin_object(self, key: RegionKey, expected_manifest_hash: str, owner_id: str) -> None:
+        if not re.fullmatch(r"[0-9a-f]{64}", expected_manifest_hash) or not re.fullmatch(r"[0-9a-f]{32}", owner_id):
+            raise TierError("invalid pin identity or manifest checksum")
+        with self.eviction_guard():
+            _manifest, actual = self.read_manifest_with_hash(key)
+            if actual != expected_manifest_hash:
+                raise TierError(f"remote manifest changed before unpinning: {key.name}")
+            pin = self._remote_path(self._object_path(key) / f".fiesta-pin-{owner_id}")
+            script = (
+                "import os,stat,sys\n"
+                "p=sys.argv[1]; expected=(sys.argv[2]+'\\n').encode('ascii')\n"
+                "try:\n fd=os.open(p,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)\n"
+                "except FileNotFoundError:\n sys.exit(0)\n"
+                "with os.fdopen(fd,'rb') as f:\n"
+                " if not stat.S_ISREG(os.fstat(f.fileno()).st_mode) or f.read(66)!=expected: sys.exit(1)\n"
+                "os.unlink(p)\n"
+                "d=os.open(os.path.dirname(p),os.O_RDONLY|os.O_DIRECTORY); os.fsync(d); os.close(d)\n"
+            )
+            self._ssh("python3 -c " + shlex.quote(script) + " " + shlex.quote(pin) + " " + shlex.quote(actual))
 
     def _exists(self, path: PurePosixPath) -> bool:
         quoted = shlex.quote(self._remote_path(path))
@@ -628,92 +701,6 @@ class OpenSSHObjectStore:
         manifest, encoded = self._manifest(key)
         return manifest, hashlib.sha256(encoded).hexdigest()
 
-    def _read_pin_hash_unlocked(self, key: RegionKey) -> str | None:
-        path = self._pin_path(key)
-        if not self._exists(path):
-            return None
-        result = self._ssh(f"head -c 4097 -- {shlex.quote(self._remote_path(path))}")
-        encoded = result.stdout.encode("utf-8")
-        if len(encoded) > 4096:
-            raise TierError(f"remote recovery pin is invalid for {key.name}")
-        try:
-            pin = json.loads(encoded)
-        except (UnicodeError, json.JSONDecodeError) as exc:
-            raise TierError(f"remote recovery pin is invalid for {key.name}") from exc
-        if (not isinstance(pin, dict) or set(pin) != {"format", "manifest_sha256"}
-                or pin.get("format") != 1
-                or not re.fullmatch(r"[0-9a-f]{64}", str(pin.get("manifest_sha256", "")))):
-            raise TierError(f"remote recovery pin is invalid for {key.name}")
-        return pin["manifest_sha256"]
-
-    def _ensure_pin_parent_unlocked(self, key: RegionKey) -> None:
-        for directory in (self.pins, self.pins / key.dimension):
-            quoted = shlex.quote(self._remote_path(directory))
-            self._ssh(
-                f"if [ -L {quoted} ]; then exit 72; "
-                f"elif [ -e {quoted} ] && [ ! -d {quoted} ]; then exit 72; fi"
-            )
-        self._ssh(f"umask 077 && mkdir -p -- {shlex.quote(self._remote_path(self.pins / key.dimension))}")
-
-    def _pin_unlocked(self, key: RegionKey, expected_manifest_hash: str) -> None:
-        if not re.fullmatch(r"[0-9a-f]{64}", expected_manifest_hash):
-            raise TierError("invalid recovery-pin manifest checksum")
-        self._ensure_pin_parent_unlocked(key)
-        _manifest, current_hash = self.read_manifest_with_hash(key)
-        if current_hash != expected_manifest_hash:
-            raise TierError(f"remote manifest changed before recovery pin for {key.name}")
-        current_pin = self._read_pin_hash_unlocked(key)
-        if current_pin is not None:
-            if current_pin != expected_manifest_hash:
-                raise TierError(f"remote object is pinned to another generation for {key.name}")
-            return
-
-        pin_path = self._pin_path(key)
-        temporary = pin_path.with_name(pin_path.name + ".tmp-" + uuid.uuid4().hex)
-        encoded = (json.dumps(
-            {"format": 1, "manifest_sha256": expected_manifest_hash}, sort_keys=True, separators=(",", ":")
-        ) + "\n").encode("utf-8")
-        try:
-            with tempfile.TemporaryDirectory(prefix="fiesta-tier-pin-") as directory:
-                local = Path(directory) / "pin.json"
-                local.write_bytes(encoded)
-                os.chmod(local, 0o600)
-                with local.open("rb") as source:
-                    os.fsync(source.fileno())
-                self._sftp([f"put -p {self._sftp_quote(local)} {self._sftp_quote(temporary)}"])
-                quoted_temporary = shlex.quote(self._remote_path(temporary))
-                quoted_parent = shlex.quote(self._remote_path(pin_path.parent))
-                self._ssh(f"sync -f -- {quoted_temporary}")
-                if self._read_pin_hash_unlocked(key) is None:
-                    self._sftp([f"rename {self._sftp_quote(temporary)} {self._sftp_quote(pin_path)}"])
-                    self._ssh(f"sync -f -- {quoted_parent}")
-                if self._read_pin_hash_unlocked(key) != expected_manifest_hash:
-                    raise TierError(f"remote recovery pin changed while being written for {key.name}")
-        except Exception:
-            self._ssh(f"rm -f -- {shlex.quote(self._remote_path(temporary))}", check=False)
-            raise
-
-    def _unpin_unlocked(self, key: RegionKey, expected_manifest_hash: str) -> None:
-        if not re.fullmatch(r"[0-9a-f]{64}", expected_manifest_hash):
-            raise TierError("invalid recovery-pin manifest checksum")
-        self._ensure_pin_parent_unlocked(key)
-        current_pin = self._read_pin_hash_unlocked(key)
-        if current_pin is None:
-            return
-        if current_pin != expected_manifest_hash:
-            raise TierError(f"remote recovery pin changed before release for {key.name}")
-        path = shlex.quote(self._remote_path(self._pin_path(key)))
-        parent = shlex.quote(self._remote_path(self._pin_path(key).parent))
-        self._ssh(f"rm -- {path} && sync -f -- {parent}")
-
-    def pin(self, key: RegionKey, expected_manifest_hash: str) -> None:
-        with self._lock, self._remote_writer_lock():
-            self._pin_unlocked(key, expected_manifest_hash)
-
-    def unpin(self, key: RegionKey, expected_manifest_hash: str) -> None:
-        with self._lock, self._remote_writer_lock():
-            self._unpin_unlocked(key, expected_manifest_hash)
-
     def manifest_hash(self, key: RegionKey) -> str:
         return hashlib.sha256(self._manifest_bytes(key)).hexdigest()
 
@@ -727,11 +714,7 @@ class OpenSSHObjectStore:
             self._fetch_unlocked(key, Path(temporary), manifest, hashlib.sha256(encoded).hexdigest())
         return manifest
 
-    def publish(
-        self, key: RegionKey, files: Mapping[str, Path], *, pin: bool = False
-    ) -> tuple[dict, str]:
-        if type(pin) is not bool:
-            raise ValueError("pin must be a boolean")
+    def publish(self, key: RegionKey, files: Mapping[str, Path]) -> tuple[dict, str]:
         with self._lock:
             self._ensure_root()
             with self._remote_writer_lock():
@@ -768,8 +751,9 @@ class OpenSSHObjectStore:
                 final = self._object_path(key)
                 if self._exists(final):
                     if self._verify_unlocked(key) == generation:
-                        if pin:
-                            self._pin_unlocked(key, manifest_hash)
+                        self._sync_remote_stage(final)
+                        self._sync_remote_directory(self.objects)
+                        self._sync_remote_directory(final.parent)
                         return generation, manifest_hash
                     raise TierError(f"remote object already exists with different contents: {key.name}")
                 if self._usage_unlocked() + total > self.max_bytes:
@@ -816,14 +800,16 @@ class OpenSSHObjectStore:
                                 raise TierError(f"remote upload verification failed for {member}")
                         if verified_manifest.read_bytes() != encoded:
                             raise TierError("remote manifest upload verification failed")
+                        self._sync_remote_stage(stage)
+                        self._sync_remote_directory(self.objects)
                         self._sftp([
                             f"rename {self._sftp_quote(stage)} {self._sftp_quote(final)}"
                         ])
+                        self._sync_remote_directory(final.parent)
+                        self._sync_remote_directory(self.staging)
                     except Exception:
                         self._ssh(f"rm -rf -- {shlex.quote(stage_s)}", check=False)
                         raise
-                if pin:
-                    self._pin_unlocked(key, manifest_hash)
                 return generation, manifest_hash
 
     def fetch(
@@ -964,7 +950,9 @@ class OpenSSHObjectStore:
             self._validate_manifest(key, manifest_to_delete)
         object_path = self._object_path(key)
         manifest_path = self._manifest_path(key)
-        pin_path = self._pin_path(key)
+        legacy_pin_root = self.root / ".pins"
+        legacy_pin_dimension = legacy_pin_root / key.dimension
+        legacy_pin_path = legacy_pin_dimension / f"r.{key.x}.{key.z}.json"
         lock_path = self.lock_path
         lines = [
             "set -eu",
@@ -978,13 +966,16 @@ class OpenSSHObjectStore:
             "trap 'exit 143' TERM",
             f"object_path={shlex.quote(self._remote_path(object_path))}",
             f"manifest_path={shlex.quote(self._remote_path(manifest_path))}",
-            f"pin_path={shlex.quote(self._remote_path(pin_path))}",
-            f"if [ -L {shlex.quote(self._remote_path(self.pins))} ] || [ -L {shlex.quote(self._remote_path(self.pins / key.dimension))} ]; then exit 72; fi",
-            'if [ -L "$pin_path" ]; then exit 72; fi',
-            'if [ -e "$pin_path" ]; then exit 74; fi',
+            f"legacy_pin_root={shlex.quote(self._remote_path(legacy_pin_root))}",
+            f"legacy_pin_dimension={shlex.quote(self._remote_path(legacy_pin_dimension))}",
+            f"legacy_pin_path={shlex.quote(self._remote_path(legacy_pin_path))}",
             'if [ -L "$object_path" ]; then exit 72; fi',
             'if [ ! -e "$object_path" ]; then exit 0; fi',
             'if [ ! -d "$object_path" ]; then exit 72; fi',
+            'if [ -L "$legacy_pin_root" ] || { [ -e "$legacy_pin_root" ] && [ ! -d "$legacy_pin_root" ]; }; then exit 72; fi',
+            'if [ -L "$legacy_pin_dimension" ] || { [ -e "$legacy_pin_dimension" ] && [ ! -d "$legacy_pin_dimension" ]; }; then exit 72; fi',
+            'if [ -e "$legacy_pin_path" ] || [ -L "$legacy_pin_path" ]; then exit 74; fi',
+            'if [ -n "$(find "$object_path" -mindepth 1 -maxdepth 1 -name ".fiesta-pin*" -print -quit)" ]; then exit 74; fi',
             'if [ -L "$manifest_path" ]; then exit 72; fi',
         ]
         if manifest_to_delete is None:
@@ -1049,12 +1040,12 @@ class OpenSSHObjectStore:
             lines.append('if [ -e "$manifest_path" ]; then ' + "; ".join(cleanup) + "; fi")
         lines.append('rmdir -- "$object_path"')
         result = self._ssh("; ".join(lines), check=False)
+        if result.returncode == 74:
+            raise ObjectPinnedError(f"remote object is pinned: {key.name}")
         if result.returncode == 71 and "FIESTA_TIER_MANIFEST_MISMATCH" in result.stderr:
             raise TierError(f"remote manifest changed before cleanup for {key.name}")
         if result.returncode == 73:
             raise TierError("remote writer lock is already present; inspect it before cleanup")
-        if result.returncode == 74:
-            raise TierError(f"remote object is pinned for recovery: {key.name}")
         if result.returncode != 0:
             raise TierError(f"remote bundle cleanup failed (exit {result.returncode}); inspect remote state")
 

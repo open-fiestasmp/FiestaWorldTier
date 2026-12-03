@@ -54,6 +54,11 @@ class FakeOpenSSH:
     def run_ssh(self, command: str, *, check: bool = True) -> subprocess.CompletedProcess[str]:
         self.ssh_commands.append(command)
         output = ""
+        if command.startswith("python3 -c "):
+            args = shlex.split(command)
+            args[3] = str(self.path(args[3]))
+            result = subprocess.run(args, capture_output=True, text=True)
+            return self.result(result.returncode, result.stdout, result.stderr)
         if command.startswith("if [ -L ") and "df -B1 --output=avail -- " in command:
             match = re.match(r"if \[ -L (.*?) \];", command)
             fallback = re.search(r"else df -B1 --output=avail -- (.*?); fi$", command)
@@ -72,13 +77,12 @@ class FakeOpenSSH:
         if command.startswith("set -eu; "):
             assignments = {}
             for part in command.split("; "):
-                if part.startswith(("lock_path=", "object_path=", "manifest_path=", "pin_path=")):
+                if part.startswith(("lock_path=", "object_path=", "manifest_path=")):
                     name, value = part.split("=", 1)
                     assignments[name] = shlex.split(value)[0]
             lock_remote = assignments["lock_path"]
             object_remote = assignments["object_path"]
             manifest_remote = assignments["manifest_path"]
-            pin_remote = assignments["pin_path"]
             digest_match = re.search(r"!= ([0-9a-f]{64})", command)
             digest = digest_match.group(1) if digest_match is not None else None
             lock_path = self.path(lock_remote)
@@ -88,17 +92,24 @@ class FakeOpenSSH:
             try:
                 object_path = self.path(object_remote)
                 manifest_path = self.path(manifest_remote)
-                pin_path = self.path(pin_remote)
-                if pin_path.is_symlink():
-                    return self.result(72, error="remote recovery pin is a symlink")
-                if pin_path.exists():
-                    return self.result(74, error="remote object is pinned for recovery")
                 if object_path.is_symlink():
                     return self.result(72, error="remote object path is a symlink")
                 if not object_path.exists():
                     return self.result()
                 if not object_path.is_dir() or manifest_path.is_symlink():
                     return self.result(72, error="unsafe remote cleanup path")
+                remote_root = PurePosixPath(object_remote).parents[2]
+                legacy_root = self.path(str(remote_root / ".pins"))
+                legacy_dimension = legacy_root / object_path.parent.name
+                legacy_pin = legacy_dimension / (object_path.name + ".json")
+                if (legacy_root.is_symlink() or (legacy_root.exists() and not legacy_root.is_dir())
+                        or legacy_dimension.is_symlink()
+                        or (legacy_dimension.exists() and not legacy_dimension.is_dir())):
+                    return self.result(72, error="unsafe legacy pin path")
+                if legacy_pin.exists() or legacy_pin.is_symlink():
+                    return self.result(74, error="legacy pin")
+                if any(child.name.startswith(".fiesta-pin") for child in object_path.iterdir()):
+                    return self.result(74, error="pinned")
                 if manifest_path.exists():
                     if digest is None:
                         return self.result(72, error="manifest appeared during cleanup")
@@ -403,6 +414,153 @@ class BlockingPublishOpenSSH(FakeOpenSSH):
 
 
 class OpenSSHStoreTests(unittest.TestCase):
+    def test_publish_stage_sync_failure_does_not_publish(self):
+        files = self.create_bundle()
+        originals = {member: path.read_bytes() for member, path in files.items()}
+        with patch.object(self.store, "_sync_remote_stage", side_effect=TierError("sync failed")):
+            with self.assertRaisesRegex(TierError, "sync failed"):
+                self.store.publish(self.key, files)
+        self.assertFalse(self.store.object_exists(self.key))
+        self.assertEqual({member: path.read_bytes() for member, path in files.items()}, originals)
+
+    def test_publish_parent_sync_failure_retains_published_and_local_data(self):
+        files = self.create_bundle()
+        originals = {member: path.read_bytes() for member, path in files.items()}
+        sync_dir = self.store._sync_remote_directory
+
+        def fail_after_rename(path):
+            if path == self.store._object_path(self.key).parent:
+                raise TierError("parent sync failed")
+            sync_dir(path)
+
+        with patch.object(self.store, "_sync_remote_directory", side_effect=fail_after_rename):
+            with self.assertRaisesRegex(TierError, "parent sync failed"):
+                self.store.publish(self.key, files)
+        self.assertTrue(self.store.object_exists(self.key))
+        self.assertEqual({member: path.read_bytes() for member, path in files.items()}, originals)
+        self.store.publish(self.key, files)
+
+    def test_staged_pin_acknowledgement_loss_keeps_local_and_retries(self):
+        server = self.root / "pin-ack-server"
+        original = {}
+        for member, source in self.create_bundle().items():
+            target = server / "world" / member
+            target.parent.mkdir(parents=True, exist_ok=True)
+            original[member] = source.read_bytes()
+            target.write_bytes(original[member])
+        @contextmanager
+        def lease(_key):
+            yield True
+        manager = TierManager(server, self.root / "pin-ack.sqlite", self.store, lease,
+                              local_free_reserve_bytes=0)
+        manager.record_access(self.key, when=100)
+        snapshot_id = "12345678-1234-1234-1234-123456789abc"
+        manager.snapshot_offload(self.key, snapshot_id, age_seconds=1)
+        digest = manager.publish_offload_snapshot(self.key, snapshot_id)
+        pin = self.store.pin_object
+        def pin_then_disconnect(*args, **kwargs):
+            pin(*args, **kwargs)
+            raise TierError("fixture lost pin acknowledgement")
+        with patch.object(self.store, "pin_object", side_effect=pin_then_disconnect):
+            with self.assertRaisesRegex(TierError, "lost pin acknowledgement"):
+                manager.finalize_offload_snapshot(self.key, snapshot_id, digest, age_seconds=1)
+        self.assertEqual(manager.state(self.key), "LOCAL_ONLY")
+        for member, content in original.items():
+            self.assertEqual((server / "world" / member).read_bytes(), content)
+        other = OpenSSHObjectStore(self.config, self.transport)
+        with self.assertRaises(TierError):
+            other.delete(self.key)
+        manager.finalize_offload_snapshot(self.key, snapshot_id, digest, age_seconds=1)
+        manager.restore(self.key)
+        for member, content in original.items():
+            self.assertEqual((server / "world" / member).read_bytes(), content)
+
+    def test_remote_pin_operations_reject_unsafe_owner_ids(self):
+        _manifest, digest = self.store.publish(self.key, self.create_bundle())
+        for owner in ("", "../escape", "a" * 31, "A" * 32, "a" * 33, "a" * 31 + "/"):
+            with self.subTest(owner=owner):
+                with self.assertRaisesRegex(TierError, "invalid pin identity"):
+                    self.store.pin_object(self.key, digest, owner)
+                with self.assertRaisesRegex(TierError, "invalid pin identity"):
+                    self.store.unpin_object(self.key, digest, owner)
+        self.assertFalse(list(self.transport.path(str(self.store._object_path(self.key))).glob(".fiesta-pin*")))
+
+    def test_two_servers_keep_shared_remote_bundle_until_both_restore(self):
+        files = self.create_bundle()
+        originals = {member: source.read_bytes() for member, source in files.items()}
+        managers = []
+        for name in ("first", "second"):
+            server = self.root / name
+            for member, content in originals.items():
+                target = server / "world" / member
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(content)
+            @contextmanager
+            def lease(_key):
+                yield True
+            managers.append(TierManager(server, self.root / (name + ".sqlite"),
+                                        OpenSSHObjectStore(self.config, self.transport), lease,
+                                        local_free_reserve_bytes=0))
+        first, second = managers
+        first.offload(self.key)
+        second.offload(self.key)
+        second.restore(self.key)
+        self.assertEqual(second.state(self.key), "LOCAL_ONLY")
+        self.assertTrue(self.store.object_exists(self.key))
+        first.restore(self.key)
+        self.assertEqual(first.state(self.key), "LOCAL_ONLY")
+        for member, content in originals.items():
+            self.assertEqual((first.server_root / "world" / member).read_bytes(), content)
+            self.assertEqual((second.server_root / "world" / member).read_bytes(), content)
+        self.assertFalse(self.store.object_exists(self.key))
+
+    def test_staged_eviction_pin_blocks_second_store_delete(self):
+        server = self.root / "pin-eviction-server"
+        for member, source in self.create_bundle().items():
+            target = server / "world" / member
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(source.read_bytes())
+        @contextmanager
+        def lease(_key):
+            yield True
+        manager = TierManager(server, self.root / "pin-eviction.sqlite", self.store, lease,
+                              local_free_reserve_bytes=0)
+        manager.record_access(self.key, when=100)
+        snapshot_id = "12345678-1234-1234-1234-123456789abc"
+        manager.snapshot_offload(self.key, snapshot_id, age_seconds=1)
+        digest = manager.publish_offload_snapshot(self.key, snapshot_id)
+        manifest = self.store.read_manifest(self.key)
+        manager.finalize_offload_snapshot(self.key, snapshot_id, digest, age_seconds=1)
+        self.assertEqual(manager.state(self.key), "REMOTE_ONLY")
+        other = OpenSSHObjectStore(self.config, self.transport)
+        with self.assertRaises(TierError):
+            other.delete(self.key, expected_manifest_hash=digest, expected_manifest=manifest)
+        self.assertTrue(other.object_exists(self.key))
+
+    def test_remote_pin_refuses_delete_from_second_store(self):
+        manifest, digest = self.store.publish(self.key, self.create_bundle())
+        self.store.pin_object(self.key, digest, "a" * 32)
+        self.store.pin_object(self.key, digest, "a" * 32)
+        other = OpenSSHObjectStore(self.config, self.transport)
+        with self.assertRaises(TierError):
+            other.delete(self.key, expected_manifest_hash=digest, expected_manifest=manifest)
+        self.assertTrue(other.object_exists(self.key))
+        self.assertEqual(other.read_manifest(self.key), manifest)
+        other.unpin_object(self.key, digest, "b" * 32)
+        with self.assertRaises(TierError):
+            other.delete(self.key, expected_manifest_hash=digest, expected_manifest=manifest)
+
+    def test_remote_pin_rejects_existing_and_wrong_hash(self):
+        _manifest, digest = self.store.publish(self.key, self.create_bundle())
+        with self.assertRaisesRegex(TierError, "manifest changed"):
+            self.store.pin_object(self.key, "0" * 64, "a" * 32)
+        pin = self.transport.path(str(self.store._object_path(self.key) / (".fiesta-pin-" + "a" * 32)))
+        pin.write_bytes(b"partial")
+        with self.assertRaises(TierError):
+            self.store.pin_object(self.key, digest, "a" * 32)
+        with self.assertRaises(TierError):
+            self.store.delete(self.key)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
@@ -447,21 +605,36 @@ class OpenSSHStoreTests(unittest.TestCase):
             files[member] = path
         return files
 
-    def test_remote_only_pin_blocks_other_store_cleanup_until_unpinned(self):
+    def test_remote_owner_pin_blocks_other_store_cleanup_until_unpinned(self):
         files = self.create_bundle()
-        _manifest, digest = self.store.publish(self.key, files, pin=True)
+        _manifest, digest = self.store.publish(self.key, files)
+        owner = "a" * 32
+        self.store.pin_object(self.key, digest, owner)
         other = OpenSSHObjectStore(self.config, self.transport)
-        pin_path = self.transport.path(str(self.store._pin_path(self.key)))
+        pin_path = self.transport.path(str(self.store._object_path(self.key) / f".fiesta-pin-{owner}"))
 
-        self.assertEqual(self.store._read_pin_hash_unlocked(self.key), digest)
-        with self.assertRaisesRegex(TierError, "pinned for recovery"):
+        self.assertEqual(pin_path.read_text(encoding="ascii").strip(), digest)
+        with self.assertRaisesRegex(TierError, "pinned"):
             other.delete(self.key, expected_manifest_hash=digest)
         self.assertTrue(self.store.object_exists(self.key))
 
-        self.store.unpin(self.key, digest)
+        self.store.unpin_object(self.key, digest, owner)
         self.assertFalse(pin_path.exists())
         other.delete(self.key, expected_manifest_hash=digest)
         self.assertFalse(self.store.object_exists(self.key))
+
+    def test_legacy_remote_pin_blocks_cleanup(self):
+        _manifest, digest = self.store.publish(self.key, self.create_bundle())
+        legacy_pin = self.transport.path(str(
+            self.store.root / ".pins" / self.key.dimension / f"r.{self.key.x}.{self.key.z}.json"
+        ))
+        legacy_pin.parent.mkdir(parents=True)
+        legacy_pin.write_text(json.dumps({"format": 1, "manifest_sha256": digest}), encoding="utf-8")
+
+        with self.assertRaisesRegex(TierError, "pinned"):
+            self.store.delete(self.key, expected_manifest_hash=digest)
+
+        self.assertTrue(self.store.object_exists(self.key))
 
     def test_eviction_guard_retains_remote_lock_across_fetch_and_releases_it(self):
         files = self.create_bundle()
@@ -541,6 +714,36 @@ class OpenSSHStoreTests(unittest.TestCase):
         self.assertEqual(transitions, ["EVICTING", "REMOTE_ONLY"])
         self.assertEqual(manager.state(self.key), "REMOTE_ONLY")
         self.assertTrue(self.store.object_exists(self.key))
+
+    def test_remote_only_object_cannot_be_deleted_after_staged_finalization(self):
+        # Protection must continue until the complete bundle is restored locally.
+        server = self.root / "post-finalize-server"
+        for member, source in self.create_bundle().items():
+            target = server / "world" / member
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(source.read_bytes())
+
+        @contextmanager
+        def lease(_key):
+            yield True
+
+        manager = TierManager(server, self.root / "post-finalize.sqlite", self.store, lease,
+                              local_free_reserve_bytes=0)
+        manager.record_access(self.key, when=100)
+        snapshot_id = "12345678-1234-1234-1234-123456789abc"
+        manager.snapshot_offload(self.key, snapshot_id, age_seconds=1)
+        digest = manager.publish_offload_snapshot(self.key, snapshot_id)
+        manifest = self.store.read_manifest(self.key)
+        manager.finalize_offload_snapshot(self.key, snapshot_id, digest, age_seconds=1)
+
+        self.assertEqual(manager.state(self.key), "REMOTE_ONLY")
+        self.assertFalse((server / "world" / "region" / f"r.{self.key.x}.{self.key.z}.mca").exists())
+        other = OpenSSHObjectStore(self.config, self.transport)
+        with self.assertRaises(TierError):
+            other.delete(self.key, expected_manifest_hash=digest, expected_manifest=manifest)
+        self.assertTrue(self.store.object_exists(self.key))
+        manager.restore(self.key)
+        self.assertTrue((server / "world" / "region" / f"r.{self.key.x}.{self.key.z}.mca").exists())
 
     def test_busy_remote_lock_fails_finalize_before_local_eviction(self):
         server = self.root / "busy-server"
