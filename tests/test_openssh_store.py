@@ -623,6 +623,52 @@ class OpenSSHStoreTests(unittest.TestCase):
         other.delete(self.key, expected_manifest_hash=digest)
         self.assertFalse(self.store.object_exists(self.key))
 
+    def test_remote_pin_racing_delete_preserves_the_pinned_object(self):
+        _manifest, digest = self.store.publish(self.key, self.create_bundle())
+        pin_started = threading.Event()
+        allow_pin = threading.Event()
+        delete_saw_lock = threading.Event()
+
+        class InterleavingOpenSSH(FakeOpenSSH):
+            def __init__(self, existing):
+                self.__dict__.update(existing.__dict__)
+
+            def run_ssh(self, command, *, check=True):
+                if command.startswith("python3 -c ") and ".fiesta-pin-" in command:
+                    pin_started.set()
+                    if not allow_pin.wait(5):
+                        raise TimeoutError("fixture did not release pin creation")
+                if command.startswith("set -eu; ") and remote_lock.exists():
+                    delete_saw_lock.set()
+                return super().run_ssh(command, check=check)
+
+        transport = InterleavingOpenSSH(self.transport)
+        pinning_store = OpenSSHObjectStore(self.config, transport)
+        deleting_store = OpenSSHObjectStore(self.config, transport)
+        remote_lock = transport.path(str(pinning_store.lock_path))
+        pin_path = transport.path(str(
+            pinning_store._object_path(self.key) / (".fiesta-pin-" + "a" * 32)
+        ))
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            pin_future = pool.submit(pinning_store.pin_object, self.key, digest, "a" * 32)
+            self.assertTrue(pin_started.wait(5))
+            delete_future = pool.submit(
+                deleting_store.delete, self.key, expected_manifest_hash=digest
+            )
+            try:
+                self.assertTrue(delete_saw_lock.wait(5))
+            finally:
+                allow_pin.set()
+            pin_future.result(timeout=5)
+            with self.assertRaises(TierError):
+                delete_future.result(timeout=5)
+
+        with self.assertRaisesRegex(TierError, "pinned"):
+            deleting_store.delete(self.key, expected_manifest_hash=digest)
+        self.assertTrue(pin_path.is_file())
+        self.assertTrue(pinning_store.object_exists(self.key))
+
     def test_legacy_remote_pin_blocks_cleanup(self):
         _manifest, digest = self.store.publish(self.key, self.create_bundle())
         legacy_pin = self.transport.path(str(
