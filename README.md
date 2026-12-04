@@ -139,8 +139,33 @@ bundle again while holding the lease. This needs temporary disk space and can
 delay access to the region for the duration of the download. A later change
 to the remote files can still invalidate that verification. Cooperating store
 operations hold the remote writer lock throughout verification and local
-eviction. An interrupted process can leave the SSH writer lock behind; inspect
-the remote operation and recover any marked region before removing that lock.
+eviction. An interrupted process can leave the SSH writer lock behind. Because
+recovery also needs that lock, clear a confirmed stale lock before recovering
+marked regions; do not infer that a lock is stale from its age alone.
+
+### Recovering a stale remote writer lock
+
+The writer lock is an empty directory under the configured remote root. It has
+no owner record, so its timestamp cannot prove that the owning process stopped.
+
+1. Stop Fiesta world-tier operations and confirm their processes have exited.
+   On a shared host, confirm with its owner that no Fiesta transfer is still
+   running. Do not kill another user's process.
+2. Connect using the private config's pinned `known_hosts` file and keep strict
+   host-key checking enabled. Inspect only `<remote_root>/.writer-lock`.
+3. Remove a confirmed stale lock with `rmdir`, which succeeds only when the
+   directory is empty. If it is not empty or the transfer state is uncertain,
+   stop and preserve it. Never use `rm -rf` on the lock, staging, or object
+   paths.
+4. Run `recover-region` for each region whose journal or marker is in
+   `EVICTING`, `REMOTE_ONLY`, or `RESTORING`, using the matching dimension root
+   and coordinates. Confirm each command reports `LOCAL` and that its terrain
+   file is present before considering any later offload.
+
+If recovery fails, leave the remote bundle, pins, and staging data intact and
+investigate before retrying. A stale lock is a manual recovery case; automatic
+lock breaking is intentionally not implemented because another user's active
+transfer must never be interrupted.
 Each tier journal now has its own durable pin for every remote-only bundle.
 The pin records the manifest hash; its owner ID is stored in the journal and
 bound to that machine and server root. Cleanup holds the shared writer lock and
