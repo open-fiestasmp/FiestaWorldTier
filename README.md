@@ -316,8 +316,10 @@ operation.
 The optional loopback integration test starts a temporary `sshd` bound only to
 `127.0.0.1`, creates temporary host/client keys, and removes its test directory
 afterward. It exercises real SSH/SFTP publication, fetch, writer-lock
-exclusion, pin protection, and deletion; it does not connect to Luna or use
-world data. Run it with:
+exclusion, pin protection, and deletion. A second case runs a disposable full
+offload, interrupts restore after one local member is published, and verifies
+recovery keeps the remote object pinned until the local bundle is complete. It
+does not connect to Luna or use world data. Run it with:
 
 ```sh
 FIESTA_REQUIRE_SSHD_TEST=1 python3 -m unittest discover -s tests -p 'test_openssh_live.py' -v

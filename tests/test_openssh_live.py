@@ -8,12 +8,20 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import nullcontext
 from pathlib import Path, PurePosixPath
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from fiesta_world_tier.openssh_store import OpenSSHConfig, OpenSSHObjectStore
-from fiesta_world_tier.store import ObjectPinnedError, RegionKey, TierError
+from fiesta_world_tier.store import (
+    ObjectPinnedError,
+    RegionBundle,
+    RegionKey,
+    TierError,
+    TierManager,
+)
 
 
 class OpenSSHLiveStoreTests(unittest.TestCase):
@@ -164,7 +172,7 @@ class OpenSSHLiveStoreTests(unittest.TestCase):
         if log_file is not None and not log_file.closed:
             log_file.close()
 
-    def test_real_ssh_sftp_round_trip_lock_and_remote_pin(self):
+    def _new_store(self):
         store_root = PurePosixPath(str(self.root / "remote-store"))
         config = OpenSSHConfig(
             host="127.0.0.1",
@@ -178,8 +186,11 @@ class OpenSSHLiveStoreTests(unittest.TestCase):
             timeout_seconds=10,
             lock_timeout_seconds=2,
         )
-        first = OpenSSHObjectStore(config)
-        second = OpenSSHObjectStore(config)
+        return OpenSSHObjectStore(config)
+
+    def test_real_ssh_sftp_round_trip_lock_and_remote_pin(self):
+        first = self._new_store()
+        second = self._new_store()
         key = RegionKey("overworld", -3, 7)
         source = self.root / "bundle"
         original = {
@@ -215,6 +226,75 @@ class OpenSSHLiveStoreTests(unittest.TestCase):
         first.unpin_object(key, digest, "a" * 32)
         second.delete(key, expected_manifest_hash=digest, expected_manifest=manifest)
         self.assertFalse(first.object_exists(key))
+
+    def test_tier_restore_recovers_over_ssh_without_deleting_remote_bundle_early(self):
+        store = self._new_store()
+        other = self._new_store()
+        server_root = self.root / "server"
+        key = RegionKey("overworld", -3, 7)
+        original = {
+            "region/r.-3.7.mca": b"terrain" * 900,
+            "entities/r.-3.7.mca": b"entities" * 300,
+            "poi/r.-3.7.mca": b"poi" * 200,
+            "region/c.-96.224.mcc": b"oversized terrain" * 400,
+        }
+        for member, data in original.items():
+            path = server_root / "world" / member
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+
+        manager = TierManager(
+            server_root,
+            self.root / "journal" / "tier.sqlite",
+            store,
+            lambda _key: nullcontext(True),
+            local_free_reserve_bytes=0,
+        )
+        manager.offload(key)
+        digest = manager.stored_manifest_hash(key)
+        marker = server_root / "world/.world-tier/remote/r.-3.7.json"
+        self.assertEqual(manager.state(key), "REMOTE_ONLY")
+        self.assertFalse((server_root / "world/region/r.-3.7.mca").exists())
+        self.assertTrue(marker.is_file())
+        with self.assertRaises(ObjectPinnedError):
+            other.delete(key, expected_manifest_hash=digest)
+
+        replace = os.replace
+        published = 0
+        stage_root = (server_root / ".world-tier-stage").resolve()
+
+        def fail_after_first_restore_member(source, destination):
+            nonlocal published
+            source_path = Path(source)
+            if source_path.resolve().is_relative_to(stage_root):
+                replace(source, destination)
+                published += 1
+                if published == 1:
+                    raise OSError("simulated interruption after publishing one member")
+                return
+            replace(source, destination)
+
+        with patch("fiesta_world_tier.store.os.replace", side_effect=fail_after_first_restore_member):
+            with self.assertRaisesRegex(OSError, "after publishing one member"):
+                manager.restore(key)
+
+        self.assertEqual(published, 1)
+        self.assertEqual(manager.state(key), "RESTORING")
+        self.assertTrue(marker.is_file())
+        self.assertTrue(store.object_exists(key))
+        self.assertFalse((server_root / "world/region/r.-3.7.mca").exists())
+        with self.assertRaises(ObjectPinnedError):
+            other.delete(key, expected_manifest_hash=digest)
+
+        manager.recover(key)
+
+        self.assertEqual(manager.state(key), "LOCAL_ONLY")
+        self.assertEqual(
+            {member: path.read_bytes() for member, path in RegionBundle(server_root, key).files().items()},
+            original,
+        )
+        self.assertFalse(marker.exists())
+        self.assertFalse(store.object_exists(key))
 
 
 if __name__ == "__main__":
