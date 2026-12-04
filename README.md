@@ -318,8 +318,10 @@ The optional loopback integration test starts a temporary `sshd` bound only to
 afterward. It exercises real SSH/SFTP publication, fetch, writer-lock
 exclusion, pin protection, and deletion. A second case runs a disposable full
 offload, interrupts restore after one local member is published, and verifies
-recovery keeps the remote object pinned until the local bundle is complete. It
-does not connect to Luna or use world data. Run it with:
+recovery keeps the remote object pinned until the local bundle is complete. A
+third stops the test SSH daemon during restore, verifies no empty terrain is
+created, then restarts it and recovers the saved bundle. It does not connect to
+Luna or use world data. Run it with:
 
 ```sh
 FIESTA_REQUIRE_SSHD_TEST=1 python3 -m unittest discover -s tests -p 'test_openssh_live.py' -v

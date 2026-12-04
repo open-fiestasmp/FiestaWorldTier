@@ -32,6 +32,7 @@ class OpenSSHLiveStoreTests(unittest.TestCase):
         sshd = shutil.which("sshd")
         if sshd is None:
             raise RuntimeError("sshd is required for the loopback SSH test")
+        cls.sshd = sshd
 
         cls.username = pwd.getpwuid(os.geteuid()).pw_name
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9._-]*", cls.username):
@@ -105,25 +106,7 @@ class OpenSSHLiveStoreTests(unittest.TestCase):
             if check.returncode != 0:
                 raise RuntimeError(f"temporary sshd config is invalid: {check.stderr.strip()}")
 
-            cls._daemon_log_file = cls.daemon_log.open("w", encoding="utf-8")
-            cls.daemon = subprocess.Popen(
-                [sshd, "-D", "-e", "-f", str(cls.sshd_config)],
-                stdout=subprocess.DEVNULL,
-                stderr=cls._daemon_log_file,
-                text=True,
-            )
-            deadline = time.monotonic() + 5
-            while time.monotonic() < deadline:
-                if cls.daemon.poll() is not None:
-                    cls._daemon_log_file.flush()
-                    raise RuntimeError(f"temporary sshd exited: {cls.daemon_log.read_text(encoding='utf-8')}")
-                try:
-                    with socket.create_connection(("127.0.0.1", cls.port), timeout=0.2):
-                        break
-                except OSError:
-                    time.sleep(0.05)
-            else:
-                raise RuntimeError("temporary sshd did not bind to loopback")
+            cls._start_daemon()
 
             ssh_home = cls.root / "ssh-home"
             ssh_config_dir = ssh_home / ".ssh"
@@ -171,6 +154,27 @@ class OpenSSHLiveStoreTests(unittest.TestCase):
         log_file = getattr(cls, "_daemon_log_file", None)
         if log_file is not None and not log_file.closed:
             log_file.close()
+
+    @classmethod
+    def _start_daemon(cls):
+        cls._daemon_log_file = cls.daemon_log.open("a", encoding="utf-8")
+        cls.daemon = subprocess.Popen(
+            [cls.sshd, "-D", "-e", "-f", str(cls.sshd_config)],
+            stdout=subprocess.DEVNULL,
+            stderr=cls._daemon_log_file,
+            text=True,
+        )
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if cls.daemon.poll() is not None:
+                cls._daemon_log_file.flush()
+                raise RuntimeError(f"temporary sshd exited: {cls.daemon_log.read_text(encoding='utf-8')}")
+            try:
+                with socket.create_connection(("127.0.0.1", cls.port), timeout=0.2):
+                    return
+            except OSError:
+                time.sleep(0.05)
+        raise RuntimeError("temporary sshd did not bind to loopback")
 
     def _new_store(self):
         store_root = PurePosixPath(str(self.root / "remote-store"))
@@ -285,6 +289,54 @@ class OpenSSHLiveStoreTests(unittest.TestCase):
         self.assertFalse((server_root / "world/region/r.-3.7.mca").exists())
         with self.assertRaises(ObjectPinnedError):
             other.delete(key, expected_manifest_hash=digest)
+
+        manager.recover(key)
+
+        self.assertEqual(manager.state(key), "LOCAL_ONLY")
+        self.assertEqual(
+            {member: path.read_bytes() for member, path in RegionBundle(server_root, key).files().items()},
+            original,
+        )
+        self.assertFalse(marker.exists())
+        self.assertFalse(store.object_exists(key))
+
+    def test_tier_restore_survives_ssh_outage_and_recovers(self):
+        store = self._new_store()
+        server_root = self.root / "server"
+        key = RegionKey("overworld", -3, 7)
+        original = {
+            "region/r.-3.7.mca": b"terrain" * 900,
+            "entities/r.-3.7.mca": b"entities" * 300,
+            "poi/r.-3.7.mca": b"poi" * 200,
+            "region/c.-96.224.mcc": b"oversized terrain" * 400,
+        }
+        for member, data in original.items():
+            path = server_root / "world" / member
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+
+        manager = TierManager(
+            server_root,
+            self.root / "journal" / "tier.sqlite",
+            store,
+            lambda _key: nullcontext(True),
+            local_free_reserve_bytes=0,
+        )
+        manager.offload(key)
+        marker = server_root / "world/.world-tier/remote/r.-3.7.json"
+        self.assertEqual(manager.state(key), "REMOTE_ONLY")
+
+        self.__class__._stop_daemon()
+        try:
+            with self.assertRaises(TierError):
+                manager.restore(key)
+            self.assertEqual(manager.state(key), "REMOTE_ONLY")
+            self.assertTrue(marker.is_file())
+            remote_object = self.root / "remote-store" / "objects" / key.dimension / f"r.{key.x}.{key.z}"
+            self.assertTrue(remote_object.is_dir())
+            self.assertFalse((server_root / "world/region/r.-3.7.mca").exists())
+        finally:
+            self.__class__._start_daemon()
 
         manager.recover(key)
 
