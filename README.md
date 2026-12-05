@@ -127,13 +127,60 @@ objects and staging directories; this is not an OS-level filesystem quota.
 reserve, and each publish checks it again while holding the store's writer
 lock. The check protects against Fiesta's own concurrent uploads, but other
 users of the filesystem can still consume space between the check and write.
-Use an OS-enforced quota as the hard limit where the host supports it. The
-example uses a 50 GB object cap and leaves a 40 GB filesystem reserve. The
+If omitted, the floor defaults to 40 GiB. It cannot limit other users of the
+filesystem, so use an OS-enforced quota as the hard cap where supported. The
+example uses a 50 GB object cap and the default 40 GiB free-space reserve. The
 companion Paper 1.21.11 patch provides
 marked demand restore, per-region I/O leases, and an experimental
 `offloadRegion(...)` API that copies a bundle under a short Paper lease, uploads
 the independent copy without the lease, then reacquires the lease to verify
-the source and evict it. The CLI requires proof of Paper's cross-process lock
+the source and evict it. Before deletion it downloads and checks the remote
+bundle again while holding the lease. This needs temporary disk space and can
+delay access to the region for the duration of the download. A later change
+to the remote files can still invalidate that verification. Cooperating store
+operations hold the remote writer lock throughout verification and local
+eviction. An interrupted process can leave the SSH writer lock behind. Because
+recovery also needs that lock, clear a confirmed stale lock before recovering
+marked regions; do not infer that a lock is stale from its age alone.
+
+### Recovering a stale remote writer lock
+
+The writer lock is a directory under the configured remote root with a private
+`.owner` marker. The marker identifies the lock generation; its timestamp does
+not prove that the owning process stopped.
+
+1. Stop Fiesta world-tier operations and confirm their processes have exited.
+   On a shared host, confirm with its owner that no Fiesta transfer is still
+   running. Do not kill another user's process.
+2. Connect using the private config's pinned `known_hosts` file and keep strict
+   host-key checking enabled. Inspect only `<remote_root>/.writer-lock`.
+3. If every transfer process is confirmed stopped, remove only the exact
+   `.owner` marker inside the stale lock, then remove the now-empty lock with
+   `rmdir`. If the marker is not a regular file or the transfer state is
+   uncertain, stop and preserve it. Never use recursive deletion on the lock,
+   staging, or object paths.
+4. Run `recover-region` for each region whose journal or marker is in
+   `EVICTING`, `REMOTE_ONLY`, or `RESTORING`, using the matching dimension root
+   and coordinates. Confirm each command reports `LOCAL` and that its terrain
+   file is present before considering any later offload.
+
+If recovery fails, leave the remote bundle, pins, and staging data intact and
+investigate before retrying. A stale lock is a manual recovery case; automatic
+lock breaking is intentionally not implemented because another user's active
+transfer must never be interrupted.
+Each tier journal now has its own durable pin for every remote-only bundle.
+The pin records the manifest hash; its owner ID is stored in the journal and
+bound to that machine and server root. Cleanup holds the shared writer lock and
+refuses to remove an object while any owner pin remains. A restore releases
+only its own pin after the local files, marker, and journal state are durable.
+Objects with a pin from the earlier `.pins/` layout remain undeletable until
+that legacy pin is explicitly resolved; the owner-pin change does not treat an
+old recovery record as disposable.
+The local and OpenSSH fixtures cover two owners sharing an object, interrupted
+pin operations, and a restore paused after fetch. These tests do not verify
+Luna's filesystem durability or protect against non-cooperating filesystem
+writes. Production eviction remains disabled.
+The CLI requires proof of Paper's cross-process lock
 for both lease-bound phases; Java/Python lock interoperation was verified on
 Linux. Staged copies need temporary local disk space, and the planner now
 cleans abandoned stage records after seven days while preserving any marked
@@ -239,7 +286,16 @@ fiesta-world-tier catalog --config /etc/fiesta-world-tier/config.json
 fiesta-world-tier candidates --config /etc/fiesta-world-tier/config.json
 fiesta-world-tier plan --config /etc/fiesta-world-tier/config.json
 fiesta-world-tier storage --config /etc/fiesta-world-tier/config.json
+fiesta-world-tier region-state --config /etc/fiesta-world-tier/config.json --dimension-key minecraft:overworld --dimension-root /srv/fiesta/world --region-x 0 --region-z 0
+fiesta-world-tier recover-region --config /etc/fiesta-world-tier/config.json --dimension-key minecraft:overworld --dimension-root /srv/fiesta/world --region-x 0 --region-z 0
 ```
+
+Paper's optional journal lookup uses `region-state` before treating a missing
+region as new. It reports `REMOTE`, `TRACKED_MISSING`, `LOCAL`, or `UNTRACKED`.
+`recover-region` restores journaled remote state, rejects missing terrain that
+the journal records as local, and leaves truly untracked regions available for
+normal generation. Enable the Paper lookup property before the first offload.
+The journal must remain available and backed up with the world-tier config.
 
 The budget planner selects oldest cold local bundles until the configured
 `local_world_data_budget_bytes` is approached. It reports selected bundle
@@ -283,6 +339,20 @@ control socket, and runtime configuration outside this repository. When
 enabled, SSH connection multiplexing uses a `%C` socket path in a private
 directory (mode `0700`) to avoid a new network handshake for every metadata
 operation.
+
+The optional loopback integration test starts a temporary `sshd` bound only to
+`127.0.0.1`, creates temporary host/client keys, and removes its test directory
+afterward. It exercises real SSH/SFTP publication, fetch, writer-lock
+exclusion, pin protection, and deletion. A second case runs a disposable full
+offload, interrupts restore after one local member is published, and verifies
+recovery keeps the remote object pinned until the local bundle is complete. A
+third stops the test SSH daemon during restore, verifies no empty terrain is
+created, then restarts it and recovers the saved bundle. It does not connect to
+Luna or use world data. Run it with:
+
+```sh
+FIESTA_REQUIRE_SSHD_TEST=1 python3 -m unittest discover -s tests -p 'test_openssh_live.py' -v
+```
 
 ## Restore space-failure fixture
 

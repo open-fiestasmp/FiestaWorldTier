@@ -18,10 +18,11 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Iterator, Mapping, Protocol, Sequence
 
-from .store import DirectoryObjectStore, RegionKey, TierError
+from .store import DirectoryObjectStore, ObjectPinnedError, RegionKey, TierError
 
 MAX_MANIFEST_BYTES = 1024 * 1024
 MAX_BUNDLE_FILES = 4096
+DEFAULT_REMOTE_MINIMUM_FREE_BYTES = 40 * 1024**3
 TRANSIENT_SSH_DIAGNOSTIC = re.compile(
     r"(?:connection refused|connection timed out|operation timed out|no route to host|"
     r"network is unreachable|connection reset by peer|connection aborted|"
@@ -68,7 +69,7 @@ class OpenSSHConfig:
     known_hosts: Path
     remote_root: PurePosixPath
     max_bytes: int
-    minimum_free_bytes: int = 0
+    minimum_free_bytes: int = DEFAULT_REMOTE_MINIMUM_FREE_BYTES
     control_path: Path | None = None
     compression: bool = False
     sftp_download_buffer_size_bytes: int = 262144
@@ -372,8 +373,9 @@ class OpenSSHObjectStore:
 
     Objects are staged under the configured remote root, verified locally, and
     published with a same-filesystem directory rename. A remote mkdir lock
-    prevents simultaneous writers. Stale locks are deliberately not broken
-    automatically: an operator must verify no transfer is still active.
+    prevents simultaneous writers; its owner marker prevents an old release
+    from removing a newer lock. Stale locks are deliberately not broken
+    automatically.
     """
 
     def __init__(self, config: OpenSSHConfig, transport: SSHTransport | None = None):
@@ -387,6 +389,15 @@ class OpenSSHObjectStore:
         self.lock_path = self.root / ".writer-lock"
         self.transport = transport or OpenSSHTransport(config)
         self._lock = threading.RLock()
+        self._writer_state = threading.local()
+
+    @contextmanager
+    def eviction_guard(self) -> Iterator[None]:
+        """Hold the cooperative remote writer lock through local eviction."""
+        with self._lock:
+            self._ensure_root()
+            with self._remote_writer_lock():
+                yield
 
     @staticmethod
     def _hash(path: Path) -> str:
@@ -449,15 +460,75 @@ class OpenSSHObjectStore:
         staging = shlex.quote(str(self.staging))
         self._ssh(f"umask 077 && mkdir -p -- {objects} {staging} && chmod 700 -- {objects} {staging}")
 
+    @staticmethod
+    def _lock_owner_script(*, claim: bool) -> str:
+        script = [
+            "import os,sys\n",
+            "lock=sys.argv[1]; value=(sys.argv[2]+'\\n').encode('ascii')\n",
+        ]
+        if claim:
+            script.extend((
+                "try: os.mkdir(lock,0o700)\n",
+                "except FileExistsError: sys.exit(73)\n",
+            ))
+        script.extend((
+            "path=os.path.join(lock,'.owner')\n",
+            "fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)\n",
+            "with os.fdopen(fd,'wb') as f:\n",
+            " if f.write(value)!=len(value): raise OSError('short lock owner write')\n",
+            " f.flush(); os.fsync(f.fileno())\n",
+            "d=os.open(lock,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW); os.fsync(d); os.close(d)\n",
+        ))
+        return "".join(script)
+
+    @staticmethod
+    def _lock_owner_release_script() -> str:
+        return (
+            "import os,stat,sys\n"
+            "lock=sys.argv[1]; expected=(sys.argv[2]+'\\n').encode('ascii')\n"
+            "path=os.path.join(lock,'.owner')\n"
+            "try: fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)\n"
+            "except FileNotFoundError: sys.exit(2)\n"
+            "with os.fdopen(fd,'rb') as f:\n"
+            " if not stat.S_ISREG(os.fstat(f.fileno()).st_mode) or f.read(66)!=expected: sys.exit(3)\n"
+            "os.unlink(path); os.rmdir(lock)\n"
+        )
+
+    def _lock_owner_command(self, script: str, owner_id: str) -> str:
+        return (
+            "python3 -c " + shlex.quote(script) + " "
+            + shlex.quote(str(self.lock_path)) + " " + shlex.quote(owner_id)
+        )
+
+    def _release_remote_writer_lock(self, owner_id: str) -> None:
+        released = self._ssh(
+            self._lock_owner_command(self._lock_owner_release_script(), owner_id),
+            check=False,
+        )
+        if released.returncode != 0:
+            raise TierError("remote writer lock ownership changed; inspect it before retrying")
+
     @contextmanager
     def _remote_writer_lock(self) -> Iterator[None]:
+        depth = getattr(self._writer_state, "depth", 0)
+        if depth:
+            self._writer_state.depth = depth + 1
+            try:
+                yield
+            finally:
+                self._writer_state.depth = depth
+            return
         lock = shlex.quote(str(self.lock_path))
         deadline = time.monotonic() + self.config.lock_timeout_seconds
+        owner_id = uuid.uuid4().hex
         while True:
-            result = self._ssh(f"umask 077 && mkdir -- {lock}", check=False)
+            result = self._ssh(
+                self._lock_owner_command(self._lock_owner_script(claim=True), owner_id),
+                check=False,
+            )
             if result.returncode == 0:
                 break
-            if result.returncode != 1:
+            if result.returncode != 73:
                 raise TierError(f"could not acquire remote writer lock (exit {result.returncode})")
             exists = self._ssh(f"test -d {lock}", check=False)
             if exists.returncode == 1:
@@ -470,12 +541,12 @@ class OpenSSHObjectStore:
             if time.monotonic() >= deadline:
                 raise TierError("remote writer lock is busy; inspect it before retrying")
             time.sleep(0.5)
+        self._writer_state.depth = 1
         try:
             yield
         finally:
-            released = self._ssh(f"rmdir -- {lock}", check=False)
-            if released.returncode != 0:
-                raise TierError("could not release remote writer lock; inspect it before retrying")
+            self._writer_state.depth = 0
+            self._release_remote_writer_lock(owner_id)
 
     def _object_path(self, key: RegionKey) -> PurePosixPath:
         return self.objects / key.dimension / f"r.{key.x}.{key.z}"
@@ -484,6 +555,81 @@ class OpenSSHObjectStore:
 
     def _manifest_path(self, key: RegionKey) -> PurePosixPath:
         return self._object_path(key) / "manifest.json"
+
+    def _sync_remote_directory(self, path: PurePosixPath) -> None:
+        script = (
+            "import os,sys\n"
+            "fd=os.open(sys.argv[1],os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)\n"
+            "try: os.fsync(fd)\n"
+            "finally: os.close(fd)\n"
+        )
+        self._ssh("python3 -c " + shlex.quote(script) + " " + shlex.quote(self._remote_path(path)))
+
+    def _sync_remote_stage(self, path: PurePosixPath) -> None:
+        script = (
+            "import os,stat,sys\n"
+            "root=sys.argv[1]\n"
+            "if os.path.islink(root) or not os.path.isdir(root): raise ValueError('invalid stage')\n"
+            "for current,dirs,files in os.walk(root,topdown=False,followlinks=False):\n"
+            " for name in dirs:\n"
+            "  if os.path.islink(os.path.join(current,name)): raise ValueError('symlink directory')\n"
+            " for name in files:\n"
+            "  fd=os.open(os.path.join(current,name),os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)\n"
+            "  try:\n"
+            "   if not stat.S_ISREG(os.fstat(fd).st_mode): raise ValueError('non-regular file')\n"
+            "   os.fsync(fd)\n"
+            "  finally: os.close(fd)\n"
+            " fd=os.open(current,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)\n"
+            " try: os.fsync(fd)\n"
+            " finally: os.close(fd)\n"
+        )
+        self._ssh("python3 -c " + shlex.quote(script) + " " + shlex.quote(self._remote_path(path)))
+
+    def pin_object(self, key: RegionKey, expected_manifest_hash: str, owner_id: str) -> None:
+        """Durably protect a verified remote object from cooperating cleanup."""
+        if not re.fullmatch(r"[0-9a-f]{64}", expected_manifest_hash) or not re.fullmatch(r"[0-9a-f]{32}", owner_id):
+            raise TierError("invalid pin identity or manifest checksum")
+        with self.eviction_guard():
+            _manifest, actual = self.read_manifest_with_hash(key)
+            if actual != expected_manifest_hash:
+                raise TierError(f"remote manifest changed before pinning: {key.name}")
+            pin = self._remote_path(self._object_path(key) / f".fiesta-pin-{owner_id}")
+            script = (
+                "import os,stat,sys\n"
+                "p=sys.argv[1]; value=sys.argv[2].encode('ascii')+b'\\n'\n"
+                "try:\n fd=os.open(p,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)\n"
+                "except FileExistsError:\n"
+                " fd=os.open(p,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)\n"
+                " with os.fdopen(fd,'rb') as f:\n"
+                "  if not stat.S_ISREG(os.fstat(f.fileno()).st_mode) or f.read(66)!=value: sys.exit(1)\n"
+                "  os.fsync(f.fileno())\n"
+                "else:\n"
+                " with os.fdopen(fd,'wb') as f:\n"
+                "  if f.write(value)!=len(value): sys.exit(1)\n"
+                "  f.flush(); os.fsync(f.fileno())\n"
+                "d=os.open(os.path.dirname(p),os.O_RDONLY|os.O_DIRECTORY); os.fsync(d); os.close(d)\n"
+            )
+            self._ssh("python3 -c " + shlex.quote(script) + " " + shlex.quote(pin) + " " + shlex.quote(actual))
+
+    def unpin_object(self, key: RegionKey, expected_manifest_hash: str, owner_id: str) -> None:
+        if not re.fullmatch(r"[0-9a-f]{64}", expected_manifest_hash) or not re.fullmatch(r"[0-9a-f]{32}", owner_id):
+            raise TierError("invalid pin identity or manifest checksum")
+        with self.eviction_guard():
+            _manifest, actual = self.read_manifest_with_hash(key)
+            if actual != expected_manifest_hash:
+                raise TierError(f"remote manifest changed before unpinning: {key.name}")
+            pin = self._remote_path(self._object_path(key) / f".fiesta-pin-{owner_id}")
+            script = (
+                "import os,stat,sys\n"
+                "p=sys.argv[1]; expected=(sys.argv[2]+'\\n').encode('ascii')\n"
+                "try:\n fd=os.open(p,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)\n"
+                "except FileNotFoundError:\n sys.exit(0)\n"
+                "with os.fdopen(fd,'rb') as f:\n"
+                " if not stat.S_ISREG(os.fstat(f.fileno()).st_mode) or f.read(66)!=expected: sys.exit(1)\n"
+                "os.unlink(p)\n"
+                "d=os.open(os.path.dirname(p),os.O_RDONLY|os.O_DIRECTORY); os.fsync(d); os.close(d)\n"
+            )
+            self._ssh("python3 -c " + shlex.quote(script) + " " + shlex.quote(pin) + " " + shlex.quote(actual))
 
     def _exists(self, path: PurePosixPath) -> bool:
         quoted = shlex.quote(self._remote_path(path))
@@ -656,6 +802,9 @@ class OpenSSHObjectStore:
                 final = self._object_path(key)
                 if self._exists(final):
                     if self._verify_unlocked(key) == generation:
+                        self._sync_remote_stage(final)
+                        self._sync_remote_directory(self.objects)
+                        self._sync_remote_directory(final.parent)
                         return generation, manifest_hash
                     raise TierError(f"remote object already exists with different contents: {key.name}")
                 if self._usage_unlocked() + total > self.max_bytes:
@@ -702,9 +851,13 @@ class OpenSSHObjectStore:
                                 raise TierError(f"remote upload verification failed for {member}")
                         if verified_manifest.read_bytes() != encoded:
                             raise TierError("remote manifest upload verification failed")
+                        self._sync_remote_stage(stage)
+                        self._sync_remote_directory(self.objects)
                         self._sftp([
                             f"rename {self._sftp_quote(stage)} {self._sftp_quote(final)}"
                         ])
+                        self._sync_remote_directory(final.parent)
+                        self._sync_remote_directory(self.staging)
                     except Exception:
                         self._ssh(f"rm -rf -- {shlex.quote(stage_s)}", check=False)
                         raise
@@ -817,82 +970,146 @@ class OpenSSHObjectStore:
         expected_manifest_hash: str | None = None,
         expected_manifest: dict | None = None,
     ) -> None:
-        if expected_manifest is not None and expected_manifest_hash is not None:
+        if expected_manifest_hash is not None and not re.fullmatch(r"[0-9a-f]{64}", expected_manifest_hash):
+            raise TierError("invalid expected manifest checksum for remote cleanup")
+        if expected_manifest is not None:
             self._validate_manifest(key, expected_manifest)
-            if not re.fullmatch(r"[0-9a-f]{64}", expected_manifest_hash):
-                raise TierError("invalid expected manifest checksum for remote cleanup")
-            object_path = self._object_path(key)
-            manifest_path = self._manifest_path(key)
-            lock_path = self.lock_path
-            lines = [
-                "set -eu",
-                "umask 077",
-                f"lock_path={shlex.quote(str(lock_path))}",
-                "if ! mkdir -- \"$lock_path\"; then exit 73; fi",
-                "cleanup() { rmdir -- \"$lock_path\" >/dev/null 2>&1 || true; }",
-                "trap cleanup EXIT",
-                "trap 'exit 129' HUP",
-                "trap 'exit 130' INT",
-                "trap 'exit 143' TERM",
-                f"manifest_path={shlex.quote(str(manifest_path))}",
-                "actual=$(sha256sum -- \"$manifest_path\")",
-                "actual=${actual%% *}",
-                f"if [ \"$actual\" != {shlex.quote(expected_manifest_hash)} ]; then echo FIESTA_TIER_MANIFEST_MISMATCH >&2; exit 71; fi",
-            ]
-            lines.extend(
-                f"rm -- {shlex.quote(self._remote_path(object_path / PurePosixPath(member)))}"
-                for member in sorted(expected_manifest["files"])
+
+        manifest_to_delete = expected_manifest
+        if manifest_to_delete is None or expected_manifest_hash is None:
+            try:
+                current_manifest, encoded = self._manifest(key)
+            except TierError:
+                if expected_manifest_hash is None:
+                    raise
+                if self._exists(self._manifest_path(key)):
+                    raise TierError(f"remote manifest is unavailable or corrupt for {key.name}")
+                manifest_to_delete = None
+            else:
+                current_hash = hashlib.sha256(encoded).hexdigest()
+                if expected_manifest_hash is not None and current_hash != expected_manifest_hash:
+                    raise TierError(f"remote manifest changed before cleanup for {key.name}")
+                if expected_manifest is not None and current_manifest != expected_manifest:
+                    raise TierError(f"remote manifest changed before cleanup for {key.name}")
+                manifest_to_delete = current_manifest
+                expected_manifest_hash = current_hash
+
+        if expected_manifest_hash is None:
+            raise TierError("remote cleanup requires a manifest checksum")
+
+        if manifest_to_delete is not None:
+            self._validate_manifest(key, manifest_to_delete)
+        object_path = self._object_path(key)
+        manifest_path = self._manifest_path(key)
+        legacy_pin_root = self.root / ".pins"
+        legacy_pin_dimension = legacy_pin_root / key.dimension
+        legacy_pin_path = legacy_pin_dimension / f"r.{key.x}.{key.z}.json"
+        lock_path = self.lock_path
+        lock_owner = uuid.uuid4().hex
+        owner_create = (
+            "python3 -c " + shlex.quote(self._lock_owner_script(claim=False))
+            + ' "$lock_path" "$lock_owner"'
+        )
+        owner_release = (
+            "python3 -c " + shlex.quote(self._lock_owner_release_script())
+            + ' "$lock_path" "$lock_owner"'
+        )
+        lines = [
+            "set -eu",
+            "umask 077",
+            f"lock_path={shlex.quote(str(lock_path))}",
+            f"lock_owner={shlex.quote(lock_owner)}",
+            "if ! mkdir -- \"$lock_path\"; then exit 73; fi",
+            f"cleanup() {{ {owner_release} >/dev/null 2>&1 || true; }}",
+            "trap cleanup EXIT",
+            "trap 'exit 129' HUP",
+            "trap 'exit 130' INT",
+            "trap 'exit 143' TERM",
+            owner_create,
+            f"object_path={shlex.quote(self._remote_path(object_path))}",
+            f"manifest_path={shlex.quote(self._remote_path(manifest_path))}",
+            f"legacy_pin_root={shlex.quote(self._remote_path(legacy_pin_root))}",
+            f"legacy_pin_dimension={shlex.quote(self._remote_path(legacy_pin_dimension))}",
+            f"legacy_pin_path={shlex.quote(self._remote_path(legacy_pin_path))}",
+            'if [ -L "$object_path" ]; then exit 72; fi',
+            'if [ ! -e "$object_path" ]; then exit 0; fi',
+            'if [ ! -d "$object_path" ]; then exit 72; fi',
+            'if [ -L "$legacy_pin_root" ] || { [ -e "$legacy_pin_root" ] && [ ! -d "$legacy_pin_root" ]; }; then exit 72; fi',
+            'if [ -L "$legacy_pin_dimension" ] || { [ -e "$legacy_pin_dimension" ] && [ ! -d "$legacy_pin_dimension" ]; }; then exit 72; fi',
+            'if [ -e "$legacy_pin_path" ] || [ -L "$legacy_pin_path" ]; then exit 74; fi',
+            'if [ -n "$(find "$object_path" -mindepth 1 -maxdepth 1 -name ".fiesta-pin*" -print -quit)" ]; then exit 74; fi',
+            'if [ -L "$manifest_path" ]; then exit 72; fi',
+        ]
+        if manifest_to_delete is None:
+            lines.append('if [ -e "$manifest_path" ]; then exit 72; fi')
+        else:
+            lines.append(
+                f"unexpected=$(find \"$object_path\" -mindepth 1 -maxdepth 1 "
+                "! -name manifest.json ! -name region ! -name entities ! -name poi -print -quit)"
             )
+            lines.append('[ -z "$unexpected" ] || exit 72')
             directories = sorted(
                 {
                     object_path / PurePosixPath(member).parent
-                    for member in expected_manifest["files"]
+                    for member in manifest_to_delete["files"]
                     if PurePosixPath(member).parent != PurePosixPath(".")
                 },
                 key=lambda path: len(path.parts),
                 reverse=True,
             )
-            lines.extend(
-                f"rmdir -- {shlex.quote(self._remote_path(path))}"
-                for path in directories
-            )
-            lines.extend([
-                f"rm -- {shlex.quote(self._remote_path(manifest_path))}",
-                f"rmdir -- {shlex.quote(self._remote_path(object_path))}",
-            ])
-            result = self._ssh("; ".join(lines), check=False)
-            if result.returncode == 71 and "FIESTA_TIER_MANIFEST_MISMATCH" in result.stderr:
-                raise TierError(f"remote manifest changed before cleanup for {key.name}")
-            if result.returncode == 73:
-                raise TierError("remote writer lock is already present; inspect it before cleanup")
-            if result.returncode != 0:
-                raise TierError(f"remote bundle cleanup failed (exit {result.returncode}); inspect remote state")
-            return
-
-        with self._lock, self._remote_writer_lock():
-            manifest, encoded = self._manifest(key)
-            if expected_manifest is not None and manifest != expected_manifest:
-                raise TierError(f"remote manifest changed before cleanup for {key.name}")
-            if (expected_manifest_hash is not None
-                    and hashlib.sha256(encoded).hexdigest() != expected_manifest_hash):
-                raise TierError(f"remote manifest changed before cleanup for {key.name}")
-            object_path = self._object_path(key)
-            lines = [
-                f"rm -- {shlex.quote(self._remote_path(object_path / PurePosixPath(member)))}"
-                for member in sorted(manifest["files"])
+            expected_by_component = {
+                component: sorted(
+                    PurePosixPath(member).name
+                    for member in manifest_to_delete["files"]
+                    if PurePosixPath(member).parts[0] == component
+                )
+                for component in ("region", "entities", "poi")
+            }
+            for component, names in expected_by_component.items():
+                directory = object_path / component
+                quoted = shlex.quote(self._remote_path(directory))
+                conditions = " ".join(f"! -name {shlex.quote(name)}" for name in names)
+                lines.append(f"if [ -L {quoted} ] || [ -e {quoted} ] && [ ! -d {quoted} ]; then exit 72; fi")
+                if conditions:
+                    lines.append(
+                        f"if [ -d {quoted} ]; then unexpected=$(find {quoted} -mindepth 1 -maxdepth 1 "
+                        f"{conditions} -print -quit); [ -z \"$unexpected\" ] || exit 72; fi"
+                    )
+                lines.append(
+                    f"if [ -d {quoted} ]; then unexpected=$(find {quoted} -mindepth 1 -maxdepth 1 "
+                    "! -type f -print -quit); [ -z \"$unexpected\" ] || exit 72; fi"
+                )
+            for directory in directories:
+                quoted = shlex.quote(self._remote_path(directory))
+                lines.append(f"if [ -L {quoted} ] || [ -e {quoted} ] && [ ! -d {quoted} ]; then exit 72; fi")
+            cleanup = [
+                '[ -f "$manifest_path" ] || exit 72',
+                'actual=$(sha256sum -- "$manifest_path")',
+                'actual=${actual%% *}',
+                f'if [ "$actual" != {shlex.quote(expected_manifest_hash)} ]; then echo FIESTA_TIER_MANIFEST_MISMATCH >&2; exit 71; fi',
             ]
-            lines.append(f"rm -- {shlex.quote(self._remote_path(object_path / 'manifest.json'))}")
-            directories = sorted(
-                {object_path / PurePosixPath(member).parent for member in manifest["files"] if PurePosixPath(member).parent != PurePosixPath(".")},
-                key=lambda path: len(path.parts),
-                reverse=True,
+            cleanup.extend(
+                f"  rm -f -- {shlex.quote(self._remote_path(object_path / PurePosixPath(member)))}"
+                for member in sorted(manifest_to_delete["files"])
             )
-            lines.extend(
-                f"rmdir -- {shlex.quote(self._remote_path(path))}"
-                for path in directories
+            cleanup.extend(
+                f"  if [ -d {shlex.quote(self._remote_path(directory))} ]; then rmdir -- {shlex.quote(self._remote_path(directory))}; fi"
+                for directory in directories
             )
-            lines.append(f"rmdir -- {shlex.quote(self._remote_path(object_path))}")
-            self._ssh(" && ".join(lines))
+            cleanup.append('unexpected=$(find "$object_path" -mindepth 1 -maxdepth 1 ! -name manifest.json -print -quit)')
+            cleanup.append('[ -z "$unexpected" ] || exit 72')
+            cleanup.append('rm -- "$manifest_path"')
+            lines.append('if [ -e "$manifest_path" ]; then ' + "; ".join(cleanup) + "; fi")
+        lines.append('rmdir -- "$object_path"')
+        result = self._ssh("; ".join(lines), check=False)
+        if result.returncode == 74:
+            raise ObjectPinnedError(f"remote object is pinned: {key.name}")
+        if result.returncode == 71 and "FIESTA_TIER_MANIFEST_MISMATCH" in result.stderr:
+            raise TierError(f"remote manifest changed before cleanup for {key.name}")
+        if result.returncode == 73:
+            raise TierError("remote writer lock is already present; inspect it before cleanup")
+        if result.returncode != 0:
+            raise TierError(f"remote bundle cleanup failed (exit {result.returncode}); inspect remote state")
 
 
 __all__ = ["OpenSSHConfig", "OpenSSHObjectStore", "OpenSSHTransport", "SSHTransport"]
