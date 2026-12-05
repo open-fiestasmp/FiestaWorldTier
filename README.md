@@ -145,18 +145,20 @@ marked regions; do not infer that a lock is stale from its age alone.
 
 ### Recovering a stale remote writer lock
 
-The writer lock is an empty directory under the configured remote root. It has
-no owner record, so its timestamp cannot prove that the owning process stopped.
+The writer lock is a directory under the configured remote root with a private
+`.owner` marker. The marker identifies the lock generation; its timestamp does
+not prove that the owning process stopped.
 
 1. Stop Fiesta world-tier operations and confirm their processes have exited.
    On a shared host, confirm with its owner that no Fiesta transfer is still
    running. Do not kill another user's process.
 2. Connect using the private config's pinned `known_hosts` file and keep strict
    host-key checking enabled. Inspect only `<remote_root>/.writer-lock`.
-3. Remove a confirmed stale lock with `rmdir`, which succeeds only when the
-   directory is empty. If it is not empty or the transfer state is uncertain,
-   stop and preserve it. Never use `rm -rf` on the lock, staging, or object
-   paths.
+3. If every transfer process is confirmed stopped, remove only the exact
+   `.owner` marker inside the stale lock, then remove the now-empty lock with
+   `rmdir`. If the marker is not a regular file or the transfer state is
+   uncertain, stop and preserve it. Never use recursive deletion on the lock,
+   staging, or object paths.
 4. Run `recover-region` for each region whose journal or marker is in
    `EVICTING`, `REMOTE_ONLY`, or `RESTORING`, using the matching dimension root
    and coordinates. Confirm each command reports `LOCAL` and that its terrain

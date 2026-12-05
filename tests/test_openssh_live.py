@@ -238,7 +238,7 @@ class OpenSSHLiveStoreTests(unittest.TestCase):
         second = self._new_store()
         owner = "b" * 32
 
-        for index in range(3):
+        for index in range(10):
             key = RegionKey("overworld", -10 - index, 20 + index)
             region = self.root / f"race-{index}" / f"r.{key.x}.{key.z}.mca"
             region.parent.mkdir(parents=True, exist_ok=True)

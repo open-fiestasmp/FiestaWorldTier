@@ -77,10 +77,11 @@ class FakeOpenSSH:
         if command.startswith("set -eu; "):
             assignments = {}
             for part in command.split("; "):
-                if part.startswith(("lock_path=", "object_path=", "manifest_path=")):
+                if part.startswith(("lock_path=", "lock_owner=", "object_path=", "manifest_path=")):
                     name, value = part.split("=", 1)
                     assignments[name] = shlex.split(value)[0]
             lock_remote = assignments["lock_path"]
+            lock_owner = assignments["lock_owner"]
             object_remote = assignments["object_path"]
             manifest_remote = assignments["manifest_path"]
             digest_match = re.search(r"!= ([0-9a-f]{64})", command)
@@ -89,6 +90,7 @@ class FakeOpenSSH:
             if lock_path.exists():
                 return self.result(73, error="writer lock exists")
             lock_path.mkdir()
+            (lock_path / ".owner").write_text(lock_owner + "\n", encoding="ascii")
             try:
                 object_path = self.path(object_remote)
                 manifest_path = self.path(manifest_remote)
@@ -156,7 +158,11 @@ class FakeOpenSSH:
                 return self.result(1, error=str(exc))
             finally:
                 if lock_path.exists():
-                    lock_path.rmdir()
+                    owner_path = lock_path / ".owner"
+                    if owner_path.is_file() and owner_path.read_text(encoding="ascii") == lock_owner + "\n":
+                        owner_path.unlink()
+                    if lock_path.exists():
+                        lock_path.rmdir()
         exists_match = re.fullmatch(
             r"if \[ -L (.*?) \]; then exit 2; elif \[ -e (.*?) \]; then exit 0; else exit 1; fi",
             command,
@@ -397,9 +403,8 @@ class BlockingPublishOpenSSH(FakeOpenSSH):
         self.lock_contended = threading.Event()
 
     def run_ssh(self, command: str, *, check: bool = True) -> subprocess.CompletedProcess[str]:
-        prefix = "umask 077 && mkdir -- "
-        if command.startswith(prefix):
-            lock = shlex.split(command[len(prefix):])[0]
+        if command.startswith("python3 -c ") and "os.mkdir(lock,0o700)" in command:
+            lock = shlex.split(command)[3]
             if self.path(lock).is_dir():
                 self.lock_contended.set()
         return super().run_ssh(command, check=check)
@@ -725,6 +730,9 @@ class OpenSSHStoreTests(unittest.TestCase):
             self.fail("child did not reach lock crash point")
         self.assertEqual(process.exitcode, 86)
         self.assertTrue(lock.is_dir())
+        owner = lock / ".owner"
+        self.assertTrue(owner.is_file())
+        self.assertRegex(owner.read_text(encoding="ascii"), r"\A[0-9a-f]{32}\n\Z")
 
     def test_staged_finalize_holds_remote_lock_through_local_eviction(self):
         server = self.root / "world-server"
@@ -1195,27 +1203,43 @@ class OpenSSHStoreTests(unittest.TestCase):
 
     def test_remote_writer_lock_retries_if_lock_disappears_between_checks(self):
         lock = shlex.quote(str(self.store.lock_path))
-        mkdir_command = f"umask 077 && mkdir -- {lock}"
         test_command = f"test -d {lock}"
-        rmdir_command = f"rmdir -- {lock}"
-        mkdir_calls = 0
+        claim_calls = 0
 
         def run(command, *, check=True):
-            nonlocal mkdir_calls
-            if command == mkdir_command:
-                mkdir_calls += 1
-                return self.transport.result(1 if mkdir_calls == 1 else 0)
+            nonlocal claim_calls
             if command == test_command:
                 return self.transport.result(1)
-            if command == rmdir_command:
-                return self.transport.result()
+            if command.startswith("python3 -c "):
+                args = shlex.split(command)
+                if "os.mkdir(lock,0o700)" in args[2]:
+                    claim_calls += 1
+                    if claim_calls == 1:
+                        return self.transport.result(73)
+                    self.transport.path(str(self.store.lock_path)).parent.mkdir(parents=True, exist_ok=True)
+                args[3] = str(self.transport.path(args[3]))
+                result = subprocess.run(args, capture_output=True, text=True)
+                return self.transport.result(result.returncode, result.stdout, result.stderr)
             raise AssertionError(f"unexpected SSH command: {command}")
 
         with patch.object(self.store, "_ssh", side_effect=run):
             with self.store._remote_writer_lock():
                 pass
 
-        self.assertEqual(mkdir_calls, 2)
+        self.assertEqual(claim_calls, 2)
+        self.assertFalse(self.transport.path(str(self.store.lock_path)).exists())
+
+    def test_remote_writer_lock_cannot_release_a_newer_owner(self):
+        self.store._ensure_root()
+        lock = self.transport.path(str(self.store.lock_path))
+        lock.mkdir()
+        (lock / ".owner").write_text("newer-owner\n", encoding="ascii")
+
+        with self.assertRaisesRegex(TierError, "ownership changed"):
+            self.store._release_remote_writer_lock("older-owner")
+
+        self.assertTrue(lock.is_dir())
+        self.assertEqual((lock / ".owner").read_text(encoding="ascii"), "newer-owner\n")
 
     def test_usage_snapshot_is_advisory_and_does_not_create_remote_directories(self):
         self.assertEqual(self.store.usage_snapshot(), 0)

@@ -373,8 +373,9 @@ class OpenSSHObjectStore:
 
     Objects are staged under the configured remote root, verified locally, and
     published with a same-filesystem directory rename. A remote mkdir lock
-    prevents simultaneous writers. Stale locks are deliberately not broken
-    automatically: an operator must verify no transfer is still active.
+    prevents simultaneous writers; its owner marker prevents an old release
+    from removing a newer lock. Stale locks are deliberately not broken
+    automatically.
     """
 
     def __init__(self, config: OpenSSHConfig, transport: SSHTransport | None = None):
@@ -459,6 +460,54 @@ class OpenSSHObjectStore:
         staging = shlex.quote(str(self.staging))
         self._ssh(f"umask 077 && mkdir -p -- {objects} {staging} && chmod 700 -- {objects} {staging}")
 
+    @staticmethod
+    def _lock_owner_script(*, claim: bool) -> str:
+        script = [
+            "import os,sys\n",
+            "lock=sys.argv[1]; value=(sys.argv[2]+'\\n').encode('ascii')\n",
+        ]
+        if claim:
+            script.extend((
+                "try: os.mkdir(lock,0o700)\n",
+                "except FileExistsError: sys.exit(73)\n",
+            ))
+        script.extend((
+            "path=os.path.join(lock,'.owner')\n",
+            "fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)\n",
+            "with os.fdopen(fd,'wb') as f:\n",
+            " if f.write(value)!=len(value): raise OSError('short lock owner write')\n",
+            " f.flush(); os.fsync(f.fileno())\n",
+            "d=os.open(lock,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW); os.fsync(d); os.close(d)\n",
+        ))
+        return "".join(script)
+
+    @staticmethod
+    def _lock_owner_release_script() -> str:
+        return (
+            "import os,stat,sys\n"
+            "lock=sys.argv[1]; expected=(sys.argv[2]+'\\n').encode('ascii')\n"
+            "path=os.path.join(lock,'.owner')\n"
+            "try: fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)\n"
+            "except FileNotFoundError: sys.exit(2)\n"
+            "with os.fdopen(fd,'rb') as f:\n"
+            " if not stat.S_ISREG(os.fstat(f.fileno()).st_mode) or f.read(66)!=expected: sys.exit(3)\n"
+            "os.unlink(path); os.rmdir(lock)\n"
+        )
+
+    def _lock_owner_command(self, script: str, owner_id: str) -> str:
+        return (
+            "python3 -c " + shlex.quote(script) + " "
+            + shlex.quote(str(self.lock_path)) + " " + shlex.quote(owner_id)
+        )
+
+    def _release_remote_writer_lock(self, owner_id: str) -> None:
+        released = self._ssh(
+            self._lock_owner_command(self._lock_owner_release_script(), owner_id),
+            check=False,
+        )
+        if released.returncode != 0:
+            raise TierError("remote writer lock ownership changed; inspect it before retrying")
+
     @contextmanager
     def _remote_writer_lock(self) -> Iterator[None]:
         depth = getattr(self._writer_state, "depth", 0)
@@ -471,11 +520,15 @@ class OpenSSHObjectStore:
             return
         lock = shlex.quote(str(self.lock_path))
         deadline = time.monotonic() + self.config.lock_timeout_seconds
+        owner_id = uuid.uuid4().hex
         while True:
-            result = self._ssh(f"umask 077 && mkdir -- {lock}", check=False)
+            result = self._ssh(
+                self._lock_owner_command(self._lock_owner_script(claim=True), owner_id),
+                check=False,
+            )
             if result.returncode == 0:
                 break
-            if result.returncode != 1:
+            if result.returncode != 73:
                 raise TierError(f"could not acquire remote writer lock (exit {result.returncode})")
             exists = self._ssh(f"test -d {lock}", check=False)
             if exists.returncode == 1:
@@ -493,9 +546,7 @@ class OpenSSHObjectStore:
             yield
         finally:
             self._writer_state.depth = 0
-            released = self._ssh(f"rmdir -- {lock}", check=False)
-            if released.returncode != 0:
-                raise TierError("could not release remote writer lock; inspect it before retrying")
+            self._release_remote_writer_lock(owner_id)
 
     def _object_path(self, key: RegionKey) -> PurePosixPath:
         return self.objects / key.dimension / f"r.{key.x}.{key.z}"
@@ -954,16 +1005,27 @@ class OpenSSHObjectStore:
         legacy_pin_dimension = legacy_pin_root / key.dimension
         legacy_pin_path = legacy_pin_dimension / f"r.{key.x}.{key.z}.json"
         lock_path = self.lock_path
+        lock_owner = uuid.uuid4().hex
+        owner_create = (
+            "python3 -c " + shlex.quote(self._lock_owner_script(claim=False))
+            + ' "$lock_path" "$lock_owner"'
+        )
+        owner_release = (
+            "python3 -c " + shlex.quote(self._lock_owner_release_script())
+            + ' "$lock_path" "$lock_owner"'
+        )
         lines = [
             "set -eu",
             "umask 077",
             f"lock_path={shlex.quote(str(lock_path))}",
+            f"lock_owner={shlex.quote(lock_owner)}",
             "if ! mkdir -- \"$lock_path\"; then exit 73; fi",
-            "cleanup() { rmdir -- \"$lock_path\" >/dev/null 2>&1 || true; }",
+            f"cleanup() {{ {owner_release} >/dev/null 2>&1 || true; }}",
             "trap cleanup EXIT",
             "trap 'exit 129' HUP",
             "trap 'exit 130' INT",
             "trap 'exit 143' TERM",
+            owner_create,
             f"object_path={shlex.quote(self._remote_path(object_path))}",
             f"manifest_path={shlex.quote(self._remote_path(manifest_path))}",
             f"legacy_pin_root={shlex.quote(self._remote_path(legacy_pin_root))}",
