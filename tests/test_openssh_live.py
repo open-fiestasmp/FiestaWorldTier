@@ -6,8 +6,10 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path, PurePosixPath
 from unittest.mock import patch
@@ -230,6 +232,67 @@ class OpenSSHLiveStoreTests(unittest.TestCase):
         first.unpin_object(key, digest, "a" * 32)
         second.delete(key, expected_manifest_hash=digest, expected_manifest=manifest)
         self.assertFalse(first.object_exists(key))
+
+    def test_real_ssh_remote_pin_racing_delete_preserves_the_winner(self):
+        first = self._new_store()
+        second = self._new_store()
+        owner = "b" * 32
+
+        for index in range(3):
+            key = RegionKey("overworld", -10 - index, 20 + index)
+            region = self.root / f"race-{index}" / f"r.{key.x}.{key.z}.mca"
+            region.parent.mkdir(parents=True, exist_ok=True)
+            region.write_bytes(b"race terrain" * 256)
+            _, digest = first.publish(key, {f"region/r.{key.x}.{key.z}.mca": region})
+            start = threading.Barrier(3)
+
+            def pin():
+                start.wait(timeout=5)
+                try:
+                    first.pin_object(key, digest, owner)
+                except TierError as exc:
+                    if str(exc) == f"remote manifest unavailable or corrupt for {key.name}":
+                        return "deleted"
+                    if str(exc) == "remote writer lock is busy; inspect it before retrying":
+                        return "busy"
+                    raise
+                return "pinned"
+
+            def delete():
+                start.wait(timeout=5)
+                try:
+                    second.delete(key, expected_manifest_hash=digest)
+                except ObjectPinnedError:
+                    return "blocked"
+                except TierError as exc:
+                    if str(exc) == "remote writer lock is already present; inspect it before cleanup":
+                        return "busy"
+                    raise
+                return "deleted"
+
+            with ThreadPoolExecutor(max_workers=2) as workers:
+                pin_result = workers.submit(pin)
+                delete_result = workers.submit(delete)
+                start.wait(timeout=5)
+                pin_state = pin_result.result(timeout=15)
+                delete_state = delete_result.result(timeout=15)
+
+            try:
+                if pin_state == "pinned":
+                    self.assertIn(delete_state, ("blocked", "busy"))
+                    self.assertTrue(first.object_exists(key))
+                elif pin_state == "deleted":
+                    self.assertEqual(delete_state, "deleted")
+                    self.assertFalse(first.object_exists(key))
+                else:
+                    self.assertEqual(pin_state, "busy")
+                    self.assertEqual(delete_state, "deleted")
+                    self.assertFalse(first.object_exists(key))
+                self.assertFalse(first._exists(first.lock_path))
+            finally:
+                if pin_state == "pinned":
+                    first.unpin_object(key, digest, owner)
+                    first.delete(key, expected_manifest_hash=digest)
 
     def test_tier_restore_recovers_over_ssh_without_deleting_remote_bundle_early(self):
         store = self._new_store()
