@@ -682,6 +682,13 @@ class StorageCliTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    def test_public_example_matches_documented_remote_tier_cap(self):
+        example = Path(__file__).resolve().parents[1] / "examples/config.json.example"
+        config = json.loads(example.read_text(encoding="utf-8"))
+
+        self.assertEqual(config["remote"]["max_bytes"], 80_000_000_000)
+        self.assertEqual(config["remote"]["minimum_free_bytes"], 40_000_000_000)
+
     def test_storage_command_reports_local_remote_and_combined_bytes_read_only(self):
         from fiesta_world_tier.cli import build_parser, storage
 
