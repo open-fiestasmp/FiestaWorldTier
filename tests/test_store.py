@@ -1063,8 +1063,9 @@ class RegionTierTests(unittest.TestCase):
         self.assertFalse((self.root / "world/region/r.-2.5.mca").exists())
         self.assertTrue(self.store.object_exists(self.key))
 
-        self.manager.abort_offload_snapshot(self.key, snapshot_id, manifest_hash)
-        self.assertFalse(self.manager._offload_snapshot_dir(snapshot_id).exists())
+        with self.assertRaisesRegex(TierError, "remote marker is present; retaining recovery copy"):
+            self.manager.abort_offload_snapshot(self.key, snapshot_id, manifest_hash)
+        self.assertTrue(self.manager._offload_snapshot_dir(snapshot_id).is_dir())
         self.assertTrue(self.store.object_exists(self.key))
         restarted_manager = TierManager(
             self.root,
@@ -1079,6 +1080,8 @@ class RegionTierTests(unittest.TestCase):
         self.assertEqual(self.local_contents(), original)
         self.assertFalse(marker.exists())
         self.assertEqual(self.store.usage(), 0)
+        restarted_manager.abort_offload_snapshot(self.key, snapshot_id, manifest_hash)
+        self.assertFalse(self.manager._offload_snapshot_dir(snapshot_id).exists())
 
     def test_staged_offload_recovers_after_crash_at_every_member_deletion(self):
         original = self.local_contents()
@@ -1177,11 +1180,71 @@ class RegionTierTests(unittest.TestCase):
         metadata_path.chmod(0o600)
         self.manager._write_remote_marker(self.key, manifest_hash)
 
-        cleaned = self.manager.cleanup_stale_offload_snapshots(max_age_seconds=100, now=201)
-        self.assertEqual(cleaned, 1)
-        self.assertFalse(snapshot_dir.exists())
+        with self.assertRaisesRegex(TierError, "remote marker is present; retaining recovery copy"):
+            self.manager.cleanup_stale_offload_snapshots(max_age_seconds=100, now=201)
+        self.assertTrue(snapshot_dir.is_dir())
         self.assertTrue(self.store.object_exists(self.key))
         self.assertTrue((self.root / "world/.world-tier/remote/r.-2.5.json").exists())
+
+    def test_abort_preserves_staged_copy_when_marked_remote_bundle_is_missing(self):
+        self.manager.record_access(self.key, when=100)
+        snapshot_id = "62345678-1234-1234-1234-123456789abc"
+        self.manager.snapshot_offload(self.key, snapshot_id, age_seconds=1)
+        manifest_hash = self.manager.publish_offload_snapshot(self.key, snapshot_id)
+        snapshot_dir = self.manager._offload_snapshot_dir(snapshot_id)
+        self.manager._write_remote_marker(self.key, manifest_hash)
+        self.store.delete(self.key, expected_manifest_hash=manifest_hash)
+        (self.root / "world/entities/r.-2.5.mca").unlink()
+
+        with self.assertRaisesRegex(TierError, "remote marker is present; retaining recovery copy"):
+            self.manager.abort_offload_snapshot(self.key, snapshot_id, manifest_hash)
+
+        self.assertTrue(snapshot_dir.is_dir())
+        self.assertTrue(self.manager._marker_path(self.key).is_file())
+        self.assertFalse(self.store.object_exists(self.key))
+
+    def test_abort_preserves_staged_copy_when_marked_remote_bundle_is_corrupt(self):
+        self.manager.record_access(self.key, when=100)
+        snapshot_id = "72345678-1234-1234-1234-123456789abc"
+        self.manager.snapshot_offload(self.key, snapshot_id, age_seconds=1)
+        manifest_hash = self.manager.publish_offload_snapshot(self.key, snapshot_id)
+        snapshot_dir = self.manager._offload_snapshot_dir(snapshot_id)
+        self.manager._write_remote_marker(self.key, manifest_hash)
+        (self.store._object_path(self.key) / "region/r.-2.5.mca").write_bytes(b"corrupt")
+        (self.root / "world/entities/r.-2.5.mca").unlink()
+
+        with self.assertRaisesRegex(TierError, "remote marker is present; retaining recovery copy"):
+            self.manager.abort_offload_snapshot(self.key, snapshot_id, manifest_hash)
+
+        self.assertTrue(snapshot_dir.is_dir())
+        self.assertTrue(self.manager._marker_path(self.key).is_file())
+        self.assertTrue(self.store.object_exists(self.key))
+
+    def test_abort_preserves_staged_copy_when_unmarked_region_is_incomplete(self):
+        self.manager.record_access(self.key, when=100)
+        snapshot_id = "82345678-1234-1234-1234-123456789abc"
+        self.manager.snapshot_offload(self.key, snapshot_id, age_seconds=1)
+        snapshot_dir = self.manager._offload_snapshot_dir(snapshot_id)
+        (self.root / "world/entities/r.-2.5.mca").unlink()
+
+        with self.assertRaisesRegex(TierError, "local bundle does not match snapshot; retaining recovery copies"):
+            self.manager.abort_offload_snapshot(self.key, snapshot_id)
+
+        self.assertTrue(snapshot_dir.is_dir())
+        self.assertFalse(self.store.object_exists(self.key))
+
+    def test_stale_offload_cleanup_preserves_stage_with_unreadable_identity(self):
+        snapshot_id = "92345678-1234-1234-1234-123456789abc"
+        self.manager.record_access(self.key, when=100)
+        self.manager.snapshot_offload(self.key, snapshot_id, age_seconds=1)
+        snapshot_dir = self.manager._offload_snapshot_dir(snapshot_id)
+        (snapshot_dir / "snapshot.json").write_text("not json", encoding="utf-8")
+        os.utime(snapshot_dir, (100, 100))
+
+        with self.assertRaisesRegex(TierError, "no valid region identity; retaining copy"):
+            self.manager.cleanup_stale_offload_snapshots(max_age_seconds=100, now=201)
+
+        self.assertTrue(snapshot_dir.is_dir())
 
     def test_stale_restore_stage_cleanup_keeps_recent_and_unknown_directories(self):
         stage_root = self.root / ".world-tier-stage"

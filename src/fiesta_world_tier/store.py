@@ -1239,37 +1239,43 @@ class TierManager:
     def abort_offload_snapshot(
         self, key: RegionKey, snapshot_id: str, expected_manifest_hash: str | None = None
     ) -> None:
-        """Discard a staged upload; retain remote data whenever a durable marker exists."""
+        """Discard an unmarked stage only when the complete local bundle matches it."""
         if expected_manifest_hash is not None and not re.fullmatch(r"[0-9a-f]{64}", expected_manifest_hash):
             raise ValueError("invalid snapshot manifest checksum")
         with self._operation_lock:
             snapshot_dir = self._offload_snapshot_dir(snapshot_id)
             marker = self._marker_path(key)
-            if marker.exists() or marker.is_symlink():
-                if expected_manifest_hash is not None:
-                    self._read_marker_hash(key, expected_manifest_hash)
             if snapshot_dir.is_symlink():
                 raise TierError("offload snapshot directory became a symlink")
-            if not marker.exists() and not marker.is_symlink() and snapshot_dir.is_dir():
-                try:
-                    _directory, metadata, staged_files = self._read_offload_snapshot(key, snapshot_id)
-                    local_files = RegionBundle(self.server_root, key).files()
-                except TierError:
-                    staged_files = {}
-                    metadata = {}
-                    local_files = {}
-                # No marker means local files remain authoritative. Delete a
-                # remote duplicate only when its exact manifest matches this
-                # staged snapshot and the full local bundle is still present.
-                if self.store.object_exists(key):
-                    if (not staged_files or set(local_files) != set(staged_files)
-                            or not self._remote_matches_snapshot(key, metadata)):
-                        raise TierError(f"snapshot cleanup is ambiguous; retaining recovery copies: {key.name}")
-                    with self.acquire_region_lease(key) as acquired:
-                        if not acquired:
-                            raise TierError(f"region is busy; refusing snapshot cleanup: {key.name}")
-                        if marker.exists() or marker.is_symlink():
-                            raise TierError(f"region acquired a remote-state marker: {key.name}")
+            if not snapshot_dir.exists():
+                return
+            if not snapshot_dir.is_dir():
+                raise TierError("offload snapshot path is not a directory")
+            try:
+                _directory, metadata, _staged_files = self._read_offload_snapshot(key, snapshot_id)
+            except TierError as exc:
+                raise TierError(f"snapshot cleanup is ambiguous; retaining recovery copy: {key.name}") from exc
+
+            if marker.exists() or marker.is_symlink():
+                with self.acquire_region_lease(key) as acquired:
+                    if not acquired:
+                        raise TierError(f"region is busy; refusing snapshot cleanup: {key.name}")
+                    marker_hash = self._read_marker_manifest_hash(key)
+                    if expected_manifest_hash is not None and marker_hash != expected_manifest_hash:
+                        raise TierError("remote marker does not match the expected snapshot")
+                    raise TierError(f"remote marker is present; retaining recovery copy: {key.name}")
+
+            with self.acquire_region_lease(key) as acquired:
+                if not acquired:
+                    raise TierError(f"region is busy; refusing snapshot cleanup: {key.name}")
+                if marker.exists() or marker.is_symlink():
+                    raise TierError(f"region acquired a remote-state marker: {key.name}")
+                if not self._local_bundle_matches_snapshot(key, metadata):
+                    raise TierError(f"local bundle does not match snapshot; retaining recovery copies: {key.name}")
+                with self.store.eviction_guard():
+                    if self.store.object_exists(key):
+                        if not self._remote_matches_snapshot(key, metadata):
+                            raise TierError(f"snapshot cleanup is ambiguous; retaining recovery copies: {key.name}")
                         manifest, remote_hash = self.store.read_manifest_with_hash(key)
                         if expected_manifest_hash is not None and remote_hash != expected_manifest_hash:
                             raise TierError("remote object hash does not match the expected snapshot")
@@ -1280,11 +1286,28 @@ class TierManager:
                             self.store.delete(key, expected_manifest_hash=remote_hash, expected_manifest=manifest)
                         except ObjectPinnedError:
                             pass
-                        if self.state(key) in ("UPLOADING", "EVICTING"):
-                            self._set_state(key, "LOCAL_ONLY", error="aborted interrupted snapshot upload")
-            if snapshot_dir.exists():
+                    if self.state(key) in ("UPLOADING", "EVICTING"):
+                        self._set_state(key, "LOCAL_ONLY", error="aborted interrupted snapshot upload")
                 shutil.rmtree(snapshot_dir)
                 self.store._fsync_dir(snapshot_dir.parent)
+
+    def _local_bundle_matches_snapshot(self, key: RegionKey, metadata: dict) -> bool:
+        try:
+            staged_files = metadata.get("files")
+            if not isinstance(staged_files, dict):
+                return False
+            local_files = RegionBundle(self.server_root, key).files()
+            if set(local_files) != set(staged_files):
+                return False
+            for member, path in local_files.items():
+                entry = staged_files.get(member)
+                if (not isinstance(entry, dict) or type(entry.get("size")) is not int
+                        or path.stat().st_size != entry["size"]
+                        or DirectoryObjectStore._hash(path) != entry.get("sha256")):
+                    return False
+        except (OSError, TierError):
+            return False
+        return True
 
     def _remote_matches_snapshot(self, key: RegionKey, metadata: dict) -> bool:
         try:
@@ -1305,6 +1328,12 @@ class TierManager:
         )
 
     def _read_marker_hash(self, key: RegionKey, expected_manifest_hash: str) -> str:
+        actual_hash = self._read_marker_manifest_hash(key)
+        if actual_hash != expected_manifest_hash:
+            raise TierError(f"world-tier marker identity or checksum mismatch: {self._marker_path(key)}")
+        return actual_hash
+
+    def _read_marker_manifest_hash(self, key: RegionKey) -> str:
         marker = self._marker_path(key)
         if marker.is_symlink() or not marker.is_file() or marker.stat().st_size > 4096:
             raise TierError(f"invalid world-tier marker: {marker}")
@@ -1317,9 +1346,10 @@ class TierManager:
                 or type(payload.get("x")) is not int or payload.get("x") != key.x
                 or type(payload.get("z")) is not int or payload.get("z") != key.z
                 or payload.get("state") not in ("REMOTE_ONLY", "EVICTING", "RESTORING")
-                or payload.get("manifest_sha256") != expected_manifest_hash):
+                or type(payload.get("manifest_sha256")) is not str
+                or not re.fullmatch(r"[0-9a-f]{64}", payload["manifest_sha256"])):
             raise TierError(f"world-tier marker identity or checksum mismatch: {marker}")
-        return expected_manifest_hash
+        return payload["manifest_sha256"]
 
     def cleanup_stale_offload_snapshots(
         self, max_age_seconds: float = 7 * 86_400, now: float | None = None
@@ -1359,12 +1389,10 @@ class TierManager:
             if created_at > cutoff:
                 continue
             if key is not None:
-                # abort validates the private stage and removes a remote copy
-                # only when no durable marker exists and local terrain remains.
+                # Marked stages stay available until region recovery clears the marker.
                 self.abort_offload_snapshot(key, match.group(1))
-            elif snapshot_dir.exists():
-                shutil.rmtree(snapshot_dir)
-                DirectoryObjectStore._fsync_dir(stage_root)
+            else:
+                raise TierError(f"stale offload stage has no valid region identity; retaining copy: {snapshot_dir}")
             cleaned += 1
         return cleaned
 
