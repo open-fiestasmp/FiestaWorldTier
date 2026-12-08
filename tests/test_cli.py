@@ -17,6 +17,7 @@ from fiesta_world_tier.cli import (
     _dimension_config,
     _journal_region_state,
     _read_marker,
+    audit_journal,
     main,
     recover_if_remote,
     region_state,
@@ -132,7 +133,7 @@ class RestoreCliTests(unittest.TestCase):
             region_state(args)
         self.assertEqual(output.getvalue().strip(), "UNTRACKED")
 
-    def test_cached_region_state_runs_recovery_cleanup_with_local_terrain(self):
+    def test_cached_region_state_is_read_only(self):
         journal = Path(self.temp.name) / "state.sqlite3"
         with closing(sqlite3.connect(journal)) as db:
             db.execute("CREATE TABLE regions (dimension TEXT, x INTEGER, z INTEGER, state TEXT)")
@@ -161,14 +162,137 @@ class RestoreCliTests(unittest.TestCase):
                 self.keys.append(key)
 
         manager = FakeManager()
-        for command in (region_state, recover_if_remote):
+        with patch("fiesta_world_tier.cli._make_manager") as make_manager:
             output = io.StringIO()
-            with patch("fiesta_world_tier.cli._make_manager", return_value=manager):
-                with redirect_stdout(output):
-                    command(args)
+            with redirect_stdout(output):
+                region_state(args)
             self.assertEqual(output.getvalue().strip(), "LOCAL")
+            make_manager.assert_not_called()
 
-        self.assertEqual(manager.keys, [RegionKey("overworld", 3, 4)] * 2)
+        output = io.StringIO()
+        with patch("fiesta_world_tier.cli._make_manager", return_value=manager):
+            with redirect_stdout(output):
+                recover_if_remote(args)
+        self.assertEqual(output.getvalue().strip(), "LOCAL")
+        self.assertEqual(manager.keys, [RegionKey("overworld", 3, 4)])
+
+    def test_journal_audit_lists_remote_rows_and_markers_without_writing(self):
+        roots = {
+            "minecraft:overworld": "world",
+            "minecraft:the_nether": "world_nether/DIM-1",
+            "minecraft:the_end": "world_the_end/DIM1",
+        }
+        for relative in roots.values():
+            (self.server_root / relative).mkdir(parents=True, exist_ok=True)
+        journal = Path(self.temp.name) / "state.sqlite3"
+        with closing(sqlite3.connect(journal)) as db:
+            db.execute("CREATE TABLE regions (dimension TEXT, x INTEGER, z INTEGER, state TEXT)")
+            db.executemany(
+                "INSERT INTO regions VALUES(?,?,?,?)",
+                [
+                    ("overworld", -2, 3, "REMOTE_ONLY"),
+                    ("nether", 4, -5, "CACHED"),
+                    ("end", 0, 0, "LOCAL_ONLY"),
+                ],
+            )
+            db.commit()
+        marker_dir = self.world / ".world-tier" / "remote"
+        marker_dir.mkdir(parents=True)
+        (marker_dir / "r.-2.3.json").write_text(json.dumps({
+            "format": 1,
+            "state": "REMOTE_ONLY",
+            "dimension": "overworld",
+            "dimension_key": "minecraft:overworld",
+            "x": -2,
+            "z": 3,
+            "manifest_sha256": "a" * 64,
+        }), encoding="utf-8")
+        config_path = Path(self.temp.name) / "config.json"
+        config_path.write_text(json.dumps({
+            "server_root": str(self.server_root),
+            "journal": str(journal),
+            "dimensions": roots,
+        }), encoding="utf-8")
+        config_path.chmod(0o600)
+        journal_before = (journal.read_bytes(), journal.stat().st_mtime_ns)
+
+        output = io.StringIO()
+        with redirect_stdout(output):
+            audit_journal(type("Args", (), {"config": str(config_path)})())
+
+        result = json.loads(output.getvalue())
+        self.assertEqual(result["journal_non_local"], [
+            {"dimension": "nether", "x": 4, "z": -5, "state": "CACHED"},
+            {"dimension": "overworld", "x": -2, "z": 3, "state": "REMOTE_ONLY"},
+        ])
+        self.assertEqual(result["markers"], [
+            {"dimension": "overworld", "x": -2, "z": 3, "state": "REMOTE_ONLY"},
+        ])
+        self.assertEqual(result["markerless_remote_states"], [])
+        self.assertEqual(result["marker_journal_state_mismatches"], [])
+        self.assertEqual(result["markers_without_remote_journal_state"], [])
+        self.assertFalse(result["tier_state_clear"])
+        self.assertEqual((journal.read_bytes(), journal.stat().st_mtime_ns), journal_before)
+
+    def test_journal_audit_flags_marker_with_no_matching_remote_state(self):
+        roots = {
+            "minecraft:overworld": "world",
+            "minecraft:the_nether": "world_nether/DIM-1",
+            "minecraft:the_end": "world_the_end/DIM1",
+        }
+        for relative in roots.values():
+            (self.server_root / relative).mkdir(parents=True, exist_ok=True)
+        journal = Path(self.temp.name) / "state.sqlite3"
+        with closing(sqlite3.connect(journal)) as db:
+            db.execute("CREATE TABLE regions (dimension TEXT, x INTEGER, z INTEGER, state TEXT)")
+            db.execute("INSERT INTO regions VALUES(?,?,?,?)", ("overworld", 1, 2, "LOCAL_ONLY"))
+            db.commit()
+        marker_dir = self.world / ".world-tier" / "remote"
+        marker_dir.mkdir(parents=True)
+        (marker_dir / "r.1.2.json").write_text(json.dumps({
+            "format": 1,
+            "state": "REMOTE_ONLY",
+            "dimension": "overworld",
+            "dimension_key": "minecraft:overworld",
+            "x": 1,
+            "z": 2,
+            "manifest_sha256": "b" * 64,
+        }), encoding="utf-8")
+        config_path = Path(self.temp.name) / "config.json"
+        config_path.write_text(json.dumps({
+            "server_root": str(self.server_root),
+            "journal": str(journal),
+            "dimensions": roots,
+        }), encoding="utf-8")
+        config_path.chmod(0o600)
+
+        output = io.StringIO()
+        with redirect_stdout(output):
+            audit_journal(type("Args", (), {"config": str(config_path)})())
+
+        result = json.loads(output.getvalue())
+        expected = {
+            "dimension": "overworld", "x": 1, "z": 2, "state": "REMOTE_ONLY",
+        }
+        self.assertEqual(result["marker_journal_state_mismatches"], [
+            {**expected, "journal_state": "LOCAL_ONLY"},
+        ])
+        self.assertEqual(result["markers_without_remote_journal_state"], [expected])
+
+    def test_journal_audit_requires_all_dimensions(self):
+        journal = Path(self.temp.name) / "state.sqlite3"
+        with closing(sqlite3.connect(journal)) as db:
+            db.execute("CREATE TABLE regions (dimension TEXT, x INTEGER, z INTEGER, state TEXT)")
+            db.commit()
+        config_path = Path(self.temp.name) / "config.json"
+        config_path.write_text(json.dumps({
+            "server_root": str(self.server_root),
+            "journal": str(journal),
+            "dimensions": {"minecraft:overworld": "world"},
+        }), encoding="utf-8")
+        config_path.chmod(0o600)
+        with self.assertRaisesRegex(TierError, "requires all three"):
+            audit_journal(type("Args", (), {"config": str(config_path)})())
 
     def test_recovery_refuses_missing_tracked_local_region(self):
         journal = Path(self.temp.name) / "state.sqlite3"

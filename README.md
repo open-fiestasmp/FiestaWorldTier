@@ -286,16 +286,70 @@ fiesta-world-tier catalog --config /etc/fiesta-world-tier/config.json
 fiesta-world-tier candidates --config /etc/fiesta-world-tier/config.json
 fiesta-world-tier plan --config /etc/fiesta-world-tier/config.json
 fiesta-world-tier storage --config /etc/fiesta-world-tier/config.json
+fiesta-world-tier audit-journal --config /etc/fiesta-world-tier/config.json
 fiesta-world-tier region-state --config /etc/fiesta-world-tier/config.json --dimension-key minecraft:overworld --dimension-root /srv/fiesta/world --region-x 0 --region-z 0
 fiesta-world-tier recover-region --config /etc/fiesta-world-tier/config.json --dimension-key minecraft:overworld --dimension-root /srv/fiesta/world --region-x 0 --region-z 0
 ```
 
 Paper's optional journal lookup uses `region-state` before treating a missing
-region as new. It reports `REMOTE`, `TRACKED_MISSING`, `LOCAL`, or `UNTRACKED`.
+region as new. The command is read-only and reports `REMOTE`,
+`TRACKED_MISSING`, `LOCAL`, or `UNTRACKED`. For a `CACHED` journal row with
+local terrain, it reports `LOCAL` without reconciling or deleting the remote
+copy. Use `audit-journal` to see the journal state.
 `recover-region` restores journaled remote state, rejects missing terrain that
 the journal records as local, and leaves truly untracked regions available for
 normal generation. Enable the Paper lookup property before the first offload.
 The journal must remain available and backed up with the world-tier config.
+
+`audit-journal` reads the SQLite journal in read-only mode and scans marker
+directories for all three dimensions. It reports non-local journal rows,
+markers, markerless remote states, marker/journal state mismatches, and markers
+without a matching remote journal state. `tier_state_clear` means only that it
+found no non-local journal rows or markers. The command does not contact the
+remote store, check running transfer processes, verify local bundle hashes, or
+prove a rollback is safe by itself.
+
+### Rolling back the Paper integration
+
+Do not start an unpatched Paper binary while any region may be remote-only. An
+unpatched server cannot interpret world-tier markers and could create new
+terrain where a restore should happen.
+
+1. Keep players out, disable the opt-in scheduler by removing both
+   `fiesta.worldTier.schedulerIntervalSeconds` and
+   `fiesta.worldTier.schedulerTargetBytes` from Paper's startup properties, and
+   stop Paper cleanly. Confirm no tier transfer process remains. On a shared
+   remote host, confirm no Fiesta transfer is still running before touching its
+   writer lock.
+2. Make and verify an independent recovery copy that includes the saved world
+   files, world-tier journal and config, staging data, and remote bundles.
+   Preserve the current and previous server binaries. Do not run stale-stage
+   cleanup or manually delete remote data as part of a binary rollback.
+3. Run `audit-journal` after Paper and tier transfers have stopped. If it finds
+   `UPLOADING` rows, use `recover-region` to return them to `LOCAL_ONLY`; this
+   does not remove local files. For `EVICTING`, `REMOTE_ONLY`, or `RESTORING`
+   rows without markers, use `recover-region` while the patched integration and
+   remote store are available. If the audit finds a marker without a matching
+   remote journal state, use `restore` for that marker; `recover-region` does
+   not recover a marker-only region. Stop and investigate any marker/journal
+   state mismatch. If recovery cannot complete, keep the server offline and
+   retain its marker, journal, and remote bundle.
+4. A `CACHED` row means the local bundle has been restored. `recover-region`
+   checks the local files against the remote manifest and may remove the remote
+   duplicate only after that match succeeds. Run it only after step 2's
+   independent recovery copy is verified. If the audit still reports any
+   non-local state or marker, stop and investigate rather than forcing a
+   rollback.
+5. Only proceed when the audit reports clear, no transfer remains, and the
+   independent stopped-server recovery copy is verified. Switch to the
+   previous known-good binary without deleting the patched binary or tier
+   data, then start under the access gate and inspect startup and world-load
+   logs before reopening.
+
+This is an operator gate, not evidence that a live rollback has been run. Test
+the full sequence on a disposable copy first. `restore` and `recover-region`
+can remove a verified redundant remote copy, so preserve the independent
+recovery copy before using either command during rollback.
 
 The budget planner selects oldest cold local bundles until the configured
 `local_world_data_budget_bytes` is approached. It reports selected bundle
