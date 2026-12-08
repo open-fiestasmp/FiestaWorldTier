@@ -193,6 +193,7 @@ class RestoreCliTests(unittest.TestCase):
                     ("overworld", -2, 3, "REMOTE_ONLY"),
                     ("nether", 4, -5, "CACHED"),
                     ("end", 0, 0, "LOCAL_ONLY"),
+                    ("end", 9, 10, "RESTORING"),
                 ],
             )
             db.commit()
@@ -222,13 +223,16 @@ class RestoreCliTests(unittest.TestCase):
 
         result = json.loads(output.getvalue())
         self.assertEqual(result["journal_non_local"], [
+            {"dimension": "end", "x": 9, "z": 10, "state": "RESTORING"},
             {"dimension": "nether", "x": 4, "z": -5, "state": "CACHED"},
             {"dimension": "overworld", "x": -2, "z": 3, "state": "REMOTE_ONLY"},
         ])
         self.assertEqual(result["markers"], [
             {"dimension": "overworld", "x": -2, "z": 3, "state": "REMOTE_ONLY"},
         ])
-        self.assertEqual(result["markerless_remote_states"], [])
+        self.assertEqual(result["markerless_remote_states"], [
+            {"dimension": "end", "x": 9, "z": 10, "state": "RESTORING"},
+        ])
         self.assertEqual(result["marker_journal_state_mismatches"], [])
         self.assertEqual(result["markers_without_remote_journal_state"], [])
         self.assertFalse(result["tier_state_clear"])
