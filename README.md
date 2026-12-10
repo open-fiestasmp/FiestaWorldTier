@@ -123,13 +123,20 @@ latency gate remains open.
 
 The OpenSSH adapter enforces a configured application byte cap across its
 objects and staging directories; this is not an OS-level filesystem quota.
+The example sets `remote.max_bytes` to 80,000,000,000 bytes. That value counts
+only tier objects and staging under `remote_root`; it does not cap proxy,
+queue, logs, or other files in the same account. Treat it as a sample for a host
+with enough verified free space, not as an 80 GB total account limit. On a
+shared host, set it below the remaining Fiesta budget after measuring the
+non-tier footprint and reserving space for the host and its other users. Keep
+tiering disabled if that budget or an enforceable quota cannot be verified.
 `remote.minimum_free_bytes` adds a free-space floor: the planner subtracts that
 reserve, and each publish checks it again while holding the store's writer
 lock. The check protects against Fiesta's own concurrent uploads, but other
 users of the filesystem can still consume space between the check and write.
 If omitted, the floor defaults to 40 GiB. It cannot limit other users of the
 filesystem, so use an OS-enforced quota as the hard cap where supported. The
-example uses a 50 GB object cap and the default 40 GiB free-space reserve. The
+example uses the default 40 GiB free-space reserve. The
 companion Paper 1.21.11 patch provides
 marked demand restore, per-region I/O leases, and an experimental
 `offloadRegion(...)` API that copies a bundle under a short Paper lease, uploads
