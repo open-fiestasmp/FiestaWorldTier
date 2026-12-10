@@ -9,7 +9,7 @@ import shutil
 import tempfile
 import threading
 import unittest
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 from unittest.mock import patch
 
@@ -341,7 +341,7 @@ class RegionTierTests(unittest.TestCase):
         copied = Path(self.temp.name) / "copied.sqlite"
         with self.manager._db() as source:
             import sqlite3
-            with sqlite3.connect(copied) as destination:
+            with closing(sqlite3.connect(copied)) as destination:
                 source.backup(destination)
         other_root = Path(self.temp.name) / "copied-server"
         other_root.mkdir()
