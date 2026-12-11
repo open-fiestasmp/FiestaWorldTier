@@ -77,10 +77,11 @@ class FakeOpenSSH:
         if command.startswith("set -eu; "):
             assignments = {}
             for part in command.split("; "):
-                if part.startswith(("lock_path=", "object_path=", "manifest_path=")):
+                if part.startswith(("lock_path=", "lock_owner=", "object_path=", "manifest_path=")):
                     name, value = part.split("=", 1)
                     assignments[name] = shlex.split(value)[0]
             lock_remote = assignments["lock_path"]
+            lock_owner = assignments["lock_owner"]
             object_remote = assignments["object_path"]
             manifest_remote = assignments["manifest_path"]
             digest_match = re.search(r"!= ([0-9a-f]{64})", command)
@@ -89,6 +90,7 @@ class FakeOpenSSH:
             if lock_path.exists():
                 return self.result(73, error="writer lock exists")
             lock_path.mkdir()
+            (lock_path / ".owner").write_text(lock_owner + "\n", encoding="ascii")
             try:
                 object_path = self.path(object_remote)
                 manifest_path = self.path(manifest_remote)
@@ -98,6 +100,16 @@ class FakeOpenSSH:
                     return self.result()
                 if not object_path.is_dir() or manifest_path.is_symlink():
                     return self.result(72, error="unsafe remote cleanup path")
+                remote_root = PurePosixPath(object_remote).parents[2]
+                legacy_root = self.path(str(remote_root / ".pins"))
+                legacy_dimension = legacy_root / object_path.parent.name
+                legacy_pin = legacy_dimension / (object_path.name + ".json")
+                if (legacy_root.is_symlink() or (legacy_root.exists() and not legacy_root.is_dir())
+                        or legacy_dimension.is_symlink()
+                        or (legacy_dimension.exists() and not legacy_dimension.is_dir())):
+                    return self.result(72, error="unsafe legacy pin path")
+                if legacy_pin.exists() or legacy_pin.is_symlink():
+                    return self.result(74, error="legacy pin")
                 if any(child.name.startswith(".fiesta-pin") for child in object_path.iterdir()):
                     return self.result(74, error="pinned")
                 if manifest_path.exists():
@@ -146,7 +158,11 @@ class FakeOpenSSH:
                 return self.result(1, error=str(exc))
             finally:
                 if lock_path.exists():
-                    lock_path.rmdir()
+                    owner_path = lock_path / ".owner"
+                    if owner_path.is_file() and owner_path.read_text(encoding="ascii") == lock_owner + "\n":
+                        owner_path.unlink()
+                    if lock_path.exists():
+                        lock_path.rmdir()
         exists_match = re.fullmatch(
             r"if \[ -L (.*?) \]; then exit 2; elif \[ -e (.*?) \]; then exit 0; else exit 1; fi",
             command,
@@ -215,6 +231,8 @@ class FakeOpenSSH:
                     output += self.path(args[-1]).read_bytes()[:limit].decode("utf-8")
                 elif args[0] == "rmdir":
                     self.path(args[-1]).rmdir()
+                elif args[0] == "sync":
+                    continue
                 elif args[0] == "rm":
                     candidate = self.path(args[-1])
                     if "-rf" in args:
@@ -592,6 +610,83 @@ class OpenSSHStoreTests(unittest.TestCase):
             files[member] = path
         return files
 
+    def test_remote_owner_pin_blocks_other_store_cleanup_until_unpinned(self):
+        files = self.create_bundle()
+        _manifest, digest = self.store.publish(self.key, files)
+        owner = "a" * 32
+        self.store.pin_object(self.key, digest, owner)
+        other = OpenSSHObjectStore(self.config, self.transport)
+        pin_path = self.transport.path(str(self.store._object_path(self.key) / f".fiesta-pin-{owner}"))
+
+        self.assertEqual(pin_path.read_text(encoding="ascii").strip(), digest)
+        with self.assertRaisesRegex(TierError, "pinned"):
+            other.delete(self.key, expected_manifest_hash=digest)
+        self.assertTrue(self.store.object_exists(self.key))
+
+        self.store.unpin_object(self.key, digest, owner)
+        self.assertFalse(pin_path.exists())
+        other.delete(self.key, expected_manifest_hash=digest)
+        self.assertFalse(self.store.object_exists(self.key))
+
+    def test_remote_pin_racing_delete_preserves_the_pinned_object(self):
+        _manifest, digest = self.store.publish(self.key, self.create_bundle())
+        pin_started = threading.Event()
+        allow_pin = threading.Event()
+        delete_saw_lock = threading.Event()
+
+        class InterleavingOpenSSH(FakeOpenSSH):
+            def __init__(self, existing):
+                self.__dict__.update(existing.__dict__)
+
+            def run_ssh(self, command, *, check=True):
+                if command.startswith("python3 -c ") and ".fiesta-pin-" in command:
+                    pin_started.set()
+                    if not allow_pin.wait(5):
+                        raise TimeoutError("fixture did not release pin creation")
+                if command.startswith("set -eu; ") and remote_lock.exists():
+                    delete_saw_lock.set()
+                return super().run_ssh(command, check=check)
+
+        transport = InterleavingOpenSSH(self.transport)
+        pinning_store = OpenSSHObjectStore(self.config, transport)
+        deleting_store = OpenSSHObjectStore(self.config, transport)
+        remote_lock = transport.path(str(pinning_store.lock_path))
+        pin_path = transport.path(str(
+            pinning_store._object_path(self.key) / (".fiesta-pin-" + "a" * 32)
+        ))
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            pin_future = pool.submit(pinning_store.pin_object, self.key, digest, "a" * 32)
+            self.assertTrue(pin_started.wait(5))
+            delete_future = pool.submit(
+                deleting_store.delete, self.key, expected_manifest_hash=digest
+            )
+            try:
+                self.assertTrue(delete_saw_lock.wait(5))
+            finally:
+                allow_pin.set()
+            pin_future.result(timeout=5)
+            with self.assertRaises(TierError):
+                delete_future.result(timeout=5)
+
+        with self.assertRaisesRegex(TierError, "pinned"):
+            deleting_store.delete(self.key, expected_manifest_hash=digest)
+        self.assertTrue(pin_path.is_file())
+        self.assertTrue(pinning_store.object_exists(self.key))
+
+    def test_legacy_remote_pin_blocks_cleanup(self):
+        _manifest, digest = self.store.publish(self.key, self.create_bundle())
+        legacy_pin = self.transport.path(str(
+            self.store.root / ".pins" / self.key.dimension / f"r.{self.key.x}.{self.key.z}.json"
+        ))
+        legacy_pin.parent.mkdir(parents=True)
+        legacy_pin.write_text(json.dumps({"format": 1, "manifest_sha256": digest}), encoding="utf-8")
+
+        with self.assertRaisesRegex(TierError, "pinned"):
+            self.store.delete(self.key, expected_manifest_hash=digest)
+
+        self.assertTrue(self.store.object_exists(self.key))
+
     def test_eviction_guard_retains_remote_lock_across_fetch_and_releases_it(self):
         files = self.create_bundle()
         manifest, digest = self.store.publish(self.key, files)
@@ -635,6 +730,9 @@ class OpenSSHStoreTests(unittest.TestCase):
             self.fail("child did not reach lock crash point")
         self.assertEqual(process.exitcode, 86)
         self.assertTrue(lock.is_dir())
+        owner = lock / ".owner"
+        self.assertTrue(owner.is_file())
+        self.assertRegex(owner.read_text(encoding="ascii"), r"\A[0-9a-f]{32}\n\Z")
 
     def test_staged_finalize_holds_remote_lock_through_local_eviction(self):
         server = self.root / "world-server"
@@ -936,6 +1034,7 @@ class OpenSSHStoreTests(unittest.TestCase):
         self.store.root = remote_root
         self.store.objects = remote_root / "objects"
         self.store.staging = remote_root / ".staging"
+        self.store.pins = remote_root / ".pins"
         self.store.lock_path = remote_root / ".writer-lock"
 
         shim = self.root / "bin"
@@ -992,6 +1091,7 @@ class OpenSSHStoreTests(unittest.TestCase):
         resumed.root = remote_root
         resumed.objects = remote_root / "objects"
         resumed.staging = remote_root / ".staging"
+        resumed.pins = remote_root / ".pins"
         resumed.lock_path = remote_root / ".writer-lock"
         resume_env = os.environ.copy()
         with patch.object(

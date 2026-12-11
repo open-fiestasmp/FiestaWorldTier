@@ -130,6 +130,15 @@ simulated hangup after one bundle member is removed. Its exit trap releases the
 writer lock, and a fresh store completes cleanup. This checks shell-level
 resume behavior, not an actual SSH disconnect or Luna host failure.
 
+Remote objects used by a remote-only journal entry now carry a durable pin that
+binds the object key to its manifest hash. A restore pins before downloading
+and releases the pin only after the complete local bundle and cached journal
+state are durable. Delete checks the pin under the shared writer lock. The
+local fixture pauses a restore after fetch and confirms that a second store
+cannot delete the bundle; the OpenSSH fixture checks the same refusal. These
+are store-level fixtures, not a concurrent test against Luna or a power-loss
+test.
+
 Before any production eviction is enabled, a disposable copy must pass:
 
 - region lease contention with chunk loads, saves, tickets, and player movement;
@@ -150,8 +159,15 @@ offload is not part of the initial rollout.
 
 - Durable bundle journal, local fixture store, and pinned OpenSSH/SFTP adapter:
   implemented as a prototype. Restore recovery covers process termination at
-  each local publication and remote cleanup boundary in fixtures; real Luna
-  power-loss recovery remains unverified.
+  each local publication and remote cleanup boundary in fixtures. Each journal
+  has a manifest-bound owner pin, so one store instance cannot remove a bundle
+  another remote-only journal still needs. The Python suite covers concurrent
+  owners, interrupted pin writes, and restore cleanup; all 168 tests pass on
+  the reconciled draft branch. Existing pins from the earlier `.pins/` format
+  remain deletion blockers pending explicit recovery. Real Luna pin/fsync
+  behavior, non-cooperating writers, and power-loss recovery remain
+  unverified. Production eviction is
+  still disabled.
 - Paper demand-restore seam with fail-closed marked recovery: implemented in
   the companion Paper 1.21.11 patch; not installed on Fiesta.
 - Paper region lease and explicit offload API with cross-process lock: implemented
@@ -165,6 +181,12 @@ offload is not part of the initial rollout.
   default, and not installed on Fiesta. Online mode rejects loaded or ticketed
   regions. It snapshots under a short exclusive lease, uploads without that
   lease, then reacquires it to recheck age and source identity before eviction.
+  The scheduler now also checks Chunky's generation and trim task maps before
+  planning and before each candidate; an active task or unreadable API state
+  blocks that pass. The focused guard fixture, checksum fixture, full Paper
+  build, restore-failure cases, and disposable client cold-chunk recovery all
+  passed in CI on 2026-12-04. That CI run did not load Chunky during the Paper
+  integration; the task-state behavior was checked by its focused fixture.
   A player can use the local region during upload; access or changes cancel
   eviction. A disposable Paper 1.21.11 run requested a saved diamond-block
   chunk during an 8-second upload; eviction was canceled, the local region

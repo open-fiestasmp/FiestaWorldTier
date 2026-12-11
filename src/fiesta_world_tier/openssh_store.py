@@ -373,8 +373,9 @@ class OpenSSHObjectStore:
 
     Objects are staged under the configured remote root, verified locally, and
     published with a same-filesystem directory rename. A remote mkdir lock
-    prevents simultaneous writers. Stale locks are deliberately not broken
-    automatically: an operator must verify no transfer is still active.
+    prevents simultaneous writers; its owner marker prevents an old release
+    from removing a newer lock. Stale locks are deliberately not broken
+    automatically.
     """
 
     def __init__(self, config: OpenSSHConfig, transport: SSHTransport | None = None):
@@ -1000,6 +1001,9 @@ class OpenSSHObjectStore:
             self._validate_manifest(key, manifest_to_delete)
         object_path = self._object_path(key)
         manifest_path = self._manifest_path(key)
+        legacy_pin_root = self.root / ".pins"
+        legacy_pin_dimension = legacy_pin_root / key.dimension
+        legacy_pin_path = legacy_pin_dimension / f"r.{key.x}.{key.z}.json"
         lock_path = self.lock_path
         lock_owner = uuid.uuid4().hex
         owner_create = (
@@ -1024,9 +1028,15 @@ class OpenSSHObjectStore:
             owner_create,
             f"object_path={shlex.quote(self._remote_path(object_path))}",
             f"manifest_path={shlex.quote(self._remote_path(manifest_path))}",
+            f"legacy_pin_root={shlex.quote(self._remote_path(legacy_pin_root))}",
+            f"legacy_pin_dimension={shlex.quote(self._remote_path(legacy_pin_dimension))}",
+            f"legacy_pin_path={shlex.quote(self._remote_path(legacy_pin_path))}",
             'if [ -L "$object_path" ]; then exit 72; fi',
             'if [ ! -e "$object_path" ]; then exit 0; fi',
             'if [ ! -d "$object_path" ]; then exit 72; fi',
+            'if [ -L "$legacy_pin_root" ] || { [ -e "$legacy_pin_root" ] && [ ! -d "$legacy_pin_root" ]; }; then exit 72; fi',
+            'if [ -L "$legacy_pin_dimension" ] || { [ -e "$legacy_pin_dimension" ] && [ ! -d "$legacy_pin_dimension" ]; }; then exit 72; fi',
+            'if [ -e "$legacy_pin_path" ] || [ -L "$legacy_pin_path" ]; then exit 74; fi',
             'if [ -n "$(find "$object_path" -mindepth 1 -maxdepth 1 -name ".fiesta-pin*" -print -quit)" ]; then exit 74; fi',
             'if [ -L "$manifest_path" ]; then exit 72; fi',
         ]

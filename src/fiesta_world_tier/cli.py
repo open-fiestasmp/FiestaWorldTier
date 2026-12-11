@@ -105,6 +105,116 @@ def _journal_region_state(config: dict, key: RegionKey) -> str | None:
     return state
 
 
+def _journal_regions(config: dict) -> list[dict]:
+    journal = Path(config["journal"]).absolute()
+    if journal.is_symlink() or not journal.is_file():
+        raise TierError("world-tier journal is missing or unsafe")
+    try:
+        with closing(sqlite3.connect(journal.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            rows = db.execute(
+                "SELECT dimension,x,z,state FROM regions ORDER BY dimension,x,z"
+            ).fetchall()
+    except (OSError, sqlite3.Error) as exc:
+        raise TierError("world-tier journal could not be read") from exc
+
+    allowed_states = {"LOCAL_ONLY", "UPLOADING", "EVICTING", "REMOTE_ONLY", "RESTORING", "CACHED"}
+    result = []
+    for dimension, x, z, state in rows:
+        if dimension not in DIMENSION_KEYS or type(x) is not int or type(z) is not int:
+            raise TierError("world-tier journal contains an invalid region identity")
+        if state not in allowed_states:
+            raise TierError("world-tier journal contains an unknown region state")
+        result.append({"dimension": dimension, "x": x, "z": z, "state": state})
+    return result
+
+
+def audit_journal(args: argparse.Namespace) -> None:
+    """Read the journal and marker directories without opening the remote store."""
+    config = _private_json(Path(args.config).absolute())
+    dimensions = config.get("dimensions")
+    expected_dimensions = {
+        dimension_key: str(DIMENSION_ROOTS[dimension])
+        for dimension, dimension_key in DIMENSION_KEYS.items()
+    }
+    if dimensions != expected_dimensions:
+        raise TierError("journal audit requires all three configured dimension roots")
+
+    server_root = Path(config["server_root"]).resolve(strict=True)
+    roots = {}
+    for dimension, dimension_key in DIMENSION_KEYS.items():
+        _, root = _dimension_config(
+            config, dimension_key, server_root / DIMENSION_ROOTS[dimension]
+        )
+        roots[dimension] = root
+
+    all_journal_regions = _journal_regions(config)
+    journal_regions = [item for item in all_journal_regions if item["state"] != "LOCAL_ONLY"]
+    journal_by_key = {
+        (item["dimension"], item["x"], item["z"]): item["state"]
+        for item in all_journal_regions
+    }
+    markers = []
+    marker_keys = set()
+    marker_pattern = re.compile(r"r\.(-?\d+)\.(-?\d+)\.json")
+    for dimension, dimension_key in DIMENSION_KEYS.items():
+        marker_dir = roots[dimension] / ".world-tier" / "remote"
+        if marker_dir.is_symlink():
+            raise TierError("remote marker directory is unsafe")
+        if not marker_dir.exists():
+            continue
+        if not marker_dir.is_dir():
+            raise TierError("remote marker path is not a directory")
+        with os.scandir(marker_dir) as scan:
+            entries = sorted(scan, key=lambda entry: entry.name)
+        for entry in entries:
+            match = marker_pattern.fullmatch(entry.name)
+            if match is None or entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                raise TierError("remote marker directory contains an unexpected entry")
+            x, z = map(int, match.groups())
+            key = RegionKey(dimension, x, z)
+            _read_marker(roots[dimension], key, dimension_key)
+            try:
+                payload = json.loads(Path(entry.path).read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                raise TierError("remote marker could not be read") from exc
+            marker_keys.add((dimension, x, z))
+            markers.append({"dimension": dimension, "x": x, "z": z, "state": payload["state"]})
+
+    needs_marker = {"EVICTING", "REMOTE_ONLY", "RESTORING"}
+    markerless_regions = [
+        item for item in journal_regions
+        if item["state"] in needs_marker
+        and (item["dimension"], item["x"], item["z"]) not in marker_keys
+    ]
+    marker_journal_states = {
+        "REMOTE_ONLY": {"EVICTING", "REMOTE_ONLY", "RESTORING"},
+        "EVICTING": {"EVICTING"},
+        "RESTORING": {"RESTORING"},
+    }
+    marker_state_mismatches = []
+    for marker in markers:
+        key = (marker["dimension"], marker["x"], marker["z"])
+        journal_state = journal_by_key.get(key)
+        if journal_state not in marker_journal_states[marker["state"]]:
+            marker_state_mismatches.append({
+                **marker,
+                "journal_state": journal_state,
+            })
+    unjournaled_markers = [
+        item for item in markers
+        if (item["dimension"], item["x"], item["z"]) not in journal_by_key
+        or journal_by_key[(item["dimension"], item["x"], item["z"])] == "LOCAL_ONLY"
+    ]
+    print(json.dumps({
+        "journal_non_local": journal_regions,
+        "markers": markers,
+        "markerless_remote_states": markerless_regions,
+        "marker_journal_state_mismatches": marker_state_mismatches,
+        "markers_without_remote_journal_state": unjournaled_markers,
+        "tier_state_clear": not journal_regions and not markers,
+    }, separators=(",", ":")))
+
+
 def region_state(args: argparse.Namespace) -> None:
     config = _private_json(Path(args.config).absolute())
     logical_dimension, dimension_root = _dimension_config(
@@ -123,7 +233,6 @@ def region_state(args: argparse.Namespace) -> None:
         if not _regular_terrain(terrain):
             print("REMOTE")
             return
-        _make_manager(config).recover(key)
         print("LOCAL")
     elif _regular_terrain(terrain):
         print("LOCAL")
@@ -469,6 +578,11 @@ def build_parser() -> argparse.ArgumentParser:
     region_state_parser.add_argument("--region-x", required=True, type=int)
     region_state_parser.add_argument("--region-z", required=True, type=int)
     region_state_parser.set_defaults(handler=region_state)
+    audit_parser = subparsers.add_parser(
+        "audit-journal", help="read-only inventory of non-local journal rows and remote markers"
+    )
+    audit_parser.add_argument("--config", required=True)
+    audit_parser.set_defaults(handler=audit_journal)
     recover_parser = subparsers.add_parser(
         "recover-region", help="recover a missing or marked region from its durable journal state"
     )
