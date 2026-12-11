@@ -294,6 +294,79 @@ class OpenSSHLiveStoreTests(unittest.TestCase):
                     first.unpin_object(key, digest, owner)
                     first.delete(key, expected_manifest_hash=digest)
 
+    def test_abort_preserves_remote_bundle_pinned_between_unpin_and_delete(self):
+        store = self._new_store()
+        other = self._new_store()
+        server_root = self.root / "abort-race-server"
+        key = RegionKey("overworld", -4, 8)
+        original = {
+            "region/r.-4.8.mca": b"terrain" * 256,
+            "entities/r.-4.8.mca": b"entities" * 128,
+            "poi/r.-4.8.mca": b"poi" * 96,
+            "region/c.-128.256.mcc": b"oversized terrain" * 64,
+        }
+        for member, content in original.items():
+            path = server_root / "world" / member
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+
+        manager = TierManager(
+            server_root,
+            self.root / "abort-race.sqlite",
+            store,
+            lambda _key: nullcontext(True),
+            local_free_reserve_bytes=0,
+        )
+        manager.record_access(key, when=100)
+        snapshot_id = "52345678-1234-1234-1234-123456789abc"
+        manager.snapshot_offload(key, snapshot_id, age_seconds=1)
+        digest = manager.publish_offload_snapshot(key, snapshot_id)
+        store.pin_object(key, digest, manager.owner_id)
+
+        owner = "c" * 32
+        unpinned = threading.Event()
+        continue_abort = threading.Event()
+        failures = []
+        original_unpin = store.unpin_object
+
+        def pause_after_unpin(*args, **kwargs):
+            original_unpin(*args, **kwargs)
+            unpinned.set()
+            if not continue_abort.wait(timeout=10):
+                raise TimeoutError("abort did not resume after the competing pin")
+
+        def abort():
+            try:
+                manager.abort_offload_snapshot(key, snapshot_id, digest)
+            except Exception as exc:
+                failures.append(exc)
+
+        with patch.object(store, "unpin_object", side_effect=pause_after_unpin):
+            worker = threading.Thread(target=abort, daemon=True)
+            worker.start()
+            try:
+                self.assertTrue(unpinned.wait(timeout=10))
+                other.pin_object(key, digest, owner)
+            finally:
+                continue_abort.set()
+                worker.join(timeout=15)
+
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(failures, [])
+        self.assertEqual(
+            {member: (server_root / "world" / member).read_bytes() for member in original},
+            original,
+        )
+        pin = Path(str(store._object_path(key) / f".fiesta-pin-{owner}"))
+        self.assertEqual(pin.read_text(encoding="ascii").strip(), digest)
+        self.assertTrue(store.object_exists(key))
+        with self.assertRaises(ObjectPinnedError):
+            store.delete(key, expected_manifest_hash=digest)
+
+        other.unpin_object(key, digest, owner)
+        store.delete(key, expected_manifest_hash=digest)
+        self.assertFalse(store.object_exists(key))
+
     def test_tier_restore_recovers_over_ssh_without_deleting_remote_bundle_early(self):
         store = self._new_store()
         other = self._new_store()
