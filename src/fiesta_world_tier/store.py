@@ -1239,7 +1239,7 @@ class TierManager:
     def abort_offload_snapshot(
         self, key: RegionKey, snapshot_id: str, expected_manifest_hash: str | None = None
     ) -> None:
-        """Discard an unmarked stage only when the complete local bundle matches it."""
+        """Discard an abandoned upload only after verifying its local copy."""
         if expected_manifest_hash is not None and not re.fullmatch(r"[0-9a-f]{64}", expected_manifest_hash):
             raise ValueError("invalid snapshot manifest checksum")
         with self._operation_lock:
@@ -1272,22 +1272,21 @@ class TierManager:
                     raise TierError(f"region acquired a remote-state marker: {key.name}")
                 if not self._local_bundle_matches_snapshot(key, metadata):
                     raise TierError(f"local bundle does not match snapshot; retaining recovery copies: {key.name}")
-                with self.store.eviction_guard():
-                    if self.store.object_exists(key):
-                        if not self._remote_matches_snapshot(key, metadata):
-                            raise TierError(f"snapshot cleanup is ambiguous; retaining recovery copies: {key.name}")
-                        manifest, remote_hash = self.store.read_manifest_with_hash(key)
-                        if expected_manifest_hash is not None and remote_hash != expected_manifest_hash:
-                            raise TierError("remote object hash does not match the expected snapshot")
-                        if not self._local_bundle_matches_manifest(key, manifest):
-                            raise TierError(f"local bundle does not match snapshot; retaining recovery copies: {key.name}")
-                        self.store.unpin_object(key, remote_hash, self.owner_id)
-                        try:
-                            self.store.delete(key, expected_manifest_hash=remote_hash, expected_manifest=manifest)
-                        except ObjectPinnedError:
-                            pass
-                    if self.state(key) in ("UPLOADING", "EVICTING"):
-                        self._set_state(key, "LOCAL_ONLY", error="aborted interrupted snapshot upload")
+                if self.store.object_exists(key):
+                    if not self._remote_matches_snapshot(key, metadata):
+                        raise TierError(f"snapshot cleanup is ambiguous; retaining recovery copies: {key.name}")
+                    manifest, remote_hash = self.store.read_manifest_with_hash(key)
+                    if expected_manifest_hash is not None and remote_hash != expected_manifest_hash:
+                        raise TierError("remote object hash does not match the expected snapshot")
+                    if not self._local_bundle_matches_manifest(key, manifest):
+                        raise TierError(f"local bundle does not match snapshot; retaining recovery copies: {key.name}")
+                    self.store.unpin_object(key, remote_hash, self.owner_id)
+                    try:
+                        self.store.delete(key, expected_manifest_hash=remote_hash, expected_manifest=manifest)
+                    except ObjectPinnedError:
+                        pass
+                if self.state(key) in ("UPLOADING", "EVICTING"):
+                    self._set_state(key, "LOCAL_ONLY", error="aborted interrupted snapshot upload")
                 shutil.rmtree(snapshot_dir)
                 self.store._fsync_dir(snapshot_dir.parent)
 

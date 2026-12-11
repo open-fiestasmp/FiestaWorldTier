@@ -146,9 +146,21 @@ bundle again while holding the lease. This needs temporary disk space and can
 delay access to the region for the duration of the download. A later change
 to the remote files can still invalidate that verification. Cooperating store
 operations hold the remote writer lock throughout verification and local
-eviction. An interrupted process can leave the SSH writer lock behind. Because
-recovery also needs that lock, clear a confirmed stale lock before recovering
-marked regions; do not infer that a lock is stale from its age alone.
+eviction. Each server places a durable, owner-specific pin on a bundle before
+evicting local files. Restore removes only that server's pin after it has
+published and verified a local copy. Cleanup refuses to remove an object while
+any owner pin remains, and malformed pins fail closed. The owner identity is
+persisted in the local journal and bound to the machine and server root, so
+copying a journal to a different server root requires manual recovery. A crash
+can leave an extra pin; that retains remote storage rather than allowing
+another server to delete a bundle still in use. All Fiesta writers sharing a
+remote root must use the pin protocol. External filesystem changes, old
+writers that ignore pins, and later corruption are still outside its
+protection. Production eviction remains disabled.
+
+An interrupted process can leave the SSH writer lock behind. Because recovery
+also needs that lock, clear a confirmed stale lock before recovering marked
+regions; do not infer that a lock is stale from its age alone.
 
 ### Recovering a stale remote writer lock
 
@@ -175,6 +187,7 @@ If recovery fails, leave the remote bundle, pins, and staging data intact and
 investigate before retrying. A stale lock is a manual recovery case; automatic
 lock breaking is intentionally not implemented because another user's active
 transfer must never be interrupted.
+
 Each tier journal now has its own durable pin for every remote-only bundle.
 The pin records the manifest hash; its owner ID is stored in the journal and
 bound to that machine and server root. Cleanup holds the shared writer lock and

@@ -547,6 +547,51 @@ class RegionTierTests(unittest.TestCase):
         self.store.unpin_object(self.key, digest, other_owner)
         self.store.delete(self.key)
 
+    def test_abort_preserves_bundle_pinned_between_unpin_and_delete(self):
+        original = self.local_contents()
+        self.manager.record_access(self.key, when=100)
+        snapshot_id = "34345678-1234-1234-1234-123456789abc"
+        self.manager.snapshot_offload(self.key, snapshot_id, age_seconds=1)
+        digest = self.manager.publish_offload_snapshot(self.key, snapshot_id)
+        self.store.pin_object(self.key, digest, self.manager.owner_id)
+        other_owner = "e" * 32
+        other = DirectoryObjectStore(self.remote, max_bytes=10_000_000)
+        unpinned = threading.Event()
+        continue_abort = threading.Event()
+        original_unpin = self.store.unpin_object
+        errors = []
+
+        def pause_after_unpin(*args, **kwargs):
+            original_unpin(*args, **kwargs)
+            unpinned.set()
+            if not continue_abort.wait(5):
+                raise TimeoutError("abort did not resume after the competing pin")
+
+        def abort_snapshot():
+            try:
+                self.manager.abort_offload_snapshot(self.key, snapshot_id, digest)
+            except Exception as exc:
+                errors.append(exc)
+
+        with patch.object(self.store, "unpin_object", side_effect=pause_after_unpin):
+            worker = threading.Thread(target=abort_snapshot, daemon=True)
+            worker.start()
+            try:
+                self.assertTrue(unpinned.wait(3), "abort did not reach the unpin boundary")
+                other.pin_object(self.key, digest, other_owner)
+            finally:
+                continue_abort.set()
+            worker.join(5)
+
+        self.assertFalse(worker.is_alive(), "abort did not finish after the competing pin")
+        self.assertEqual(errors, [])
+        self.assertEqual(self.local_contents(), original)
+        self.assertTrue(other.object_exists(self.key))
+        with self.assertRaisesRegex(TierError, "pinned"):
+            self.store.delete(self.key)
+        other.unpin_object(self.key, digest, other_owner)
+        self.store.delete(self.key)
+
     def test_abort_crash_after_unpin_preserves_other_owner_and_can_retry(self):
         original = self.local_contents()
         self.manager.record_access(self.key, when=100)
