@@ -141,10 +141,17 @@ to the remote files can still invalidate that verification. Cooperating store
 operations hold the remote writer lock throughout verification and local
 eviction. An interrupted process can leave the SSH writer lock behind; inspect
 the remote operation and recover any marked region before removing that lock.
-The lock does not stop external filesystem writes or later corruption. After
-it is released, another store instance can delete a remote-only bundle even
-while the local journal and marker still need it. A durable remote pin and
-recovery protocol is required before production eviction can be enabled.
+Each server now places a durable, owner-specific pin on a bundle before local
+eviction. Restore removes only that server's pin after it has published and
+verified a local copy. The store refuses deletion while any owner pin remains,
+and malformed pins fail closed. The owner identity is persisted in the local
+journal and bound to the machine and server root, so copying a journal to a
+different server root requires manual recovery. A crash can leave an extra pin;
+that retains remote storage rather than allowing another server to delete a
+bundle still in use. All Fiesta writers sharing a remote root must use the pin
+protocol. External filesystem changes, old writers that ignore pins, and later
+corruption are still outside its protection. This protocol is in the prototype
+branch and is not deployed; production eviction remains disabled.
 The CLI requires proof of Paper's cross-process lock
 for both lease-bound phases; Java/Python lock interoperation was verified on
 Linux. Staged copies need temporary local disk space, and the planner now

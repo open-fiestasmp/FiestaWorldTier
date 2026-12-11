@@ -85,6 +85,16 @@ affected dimension and preserve every surviving copy for manual recovery. Never
 delete the only verified copy. The local prototype tests the transfer boundary;
 it cannot prove Paper's file-handle or save-queue integration.
 
+When multiple Fiesta servers share the object store, each journal has a stable
+owner identity bound to its machine and server root. Before removing a local
+bundle, the server writes and syncs an owner pin under the remote writer lock.
+Restore publishes and verifies the local bundle before removing that owner's
+pin; remote cleanup refuses to proceed while any owner pin remains. A stale or
+malformed pin blocks cleanup and needs operator reconciliation. Every writer
+against the same root must honor this protocol. It cannot protect against an
+external writer that ignores the lock and pins, so this is not a substitute
+for an enforced single-writer boundary.
+
 The repository includes an OpenSSH/SFTP adapter with strict host-key checking,
 mode-checked identity files, a dedicated remote root, a single-writer lock,
 quota measurement, staged upload, read-back checksum verification, and atomic
